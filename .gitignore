@@ -1,0 +1,17 @@
+# Binaries & build artifacts
+caddy
+*.exe
+*.dll
+*.so
+*.dylib
+bin/
+
+# Go
+vendor/
+go.work
+
+# Local test/runtime outputs
+*.db
+*.log
+*.mmdb
+.DS_Store

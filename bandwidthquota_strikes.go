@@ -1,0 +1,725 @@
+package argus
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	bolt "go.etcd.io/bbolt"
+	"go.uber.org/zap"
+)
+
+const (
+	defaultPolicyName = "default"
+	banScopePolicy    = "policy"
+	banScopeGlobal    = "global"
+)
+
+var (
+	strikesBucketName = []byte("strikes-v1")
+	bansBucketName    = []byte("bans-v1")
+)
+
+// StrikeBanConfig configures repeat-offender auto-banning when a client prefix
+// repeatedly exhausts a bandwidth_quota window.
+//
+// Example heuristic: if a /32 (or /64) hits a 24h download limit a second time
+// (separated by at least Cooldown so retries within the same 24h breach count
+// as a single strike), issue a permanent or long-TTL ban.
+type StrikeBanConfig struct {
+	// Threshold is the number of distinct strikes required to trigger a ban (e.g. 2).
+	Threshold int `json:"threshold"`
+	// Cooldown is the minimum separation between two distinct strikes for the
+	// same prefix (e.g. 24h). Retries during an active breach within Cooldown do
+	// not advance the strike counter.
+	Cooldown caddy.Duration `json:"cooldown,omitempty"`
+	// Window is the rolling horizon over which strikes accumulate before decaying
+	// (e.g. 30d). Zero means strikes never decay.
+	Window caddy.Duration `json:"window,omitempty"`
+	// BanDuration is the ban TTL ("permanent" / "0" for a permanent ban, or a
+	// finite duration like "30d" / "90d").
+	BanDuration string `json:"ban_duration,omitempty"`
+	// Scope controls where the ban applies: "policy" (default, enforced by this
+	// bandwidth_quota policy) or "global" (also pushed to the shared Argus App so
+	// `argus` rejects the prefix across the entire site).
+	Scope string `json:"scope,omitempty"`
+	// StatusCode is the HTTP status returned to banned clients (default 403).
+	StatusCode int `json:"status_code,omitempty"`
+	// MinWindow optionally restricts strikes to breaches of windows whose
+	// duration is at least MinWindow (e.g. 24h so a short 5h window burst does
+	// not count as a 24h strike).
+	MinWindow caddy.Duration `json:"min_window,omitempty"`
+}
+
+type strikePolicy struct {
+	enabled      bool
+	threshold    int
+	cooldown     time.Duration
+	strikeWindow time.Duration // 0 = never decay
+	banDuration  time.Duration // 0 when permanent
+	permanent    bool
+	scope        string
+	statusCode   int
+	minWindow    time.Duration
+}
+
+func (c *StrikeBanConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	if c.Threshold < 1 {
+		return fmt.Errorf("bandwidth_quota strike_ban threshold must be >= 1, got %d", c.Threshold)
+	}
+	if time.Duration(c.Cooldown) < 0 {
+		return fmt.Errorf("bandwidth_quota strike_ban cooldown must not be negative, got %s", time.Duration(c.Cooldown))
+	}
+	if time.Duration(c.Window) < 0 {
+		return fmt.Errorf("bandwidth_quota strike_ban window must not be negative, got %s", time.Duration(c.Window))
+	}
+	if time.Duration(c.MinWindow) < 0 {
+		return fmt.Errorf("bandwidth_quota strike_ban min_window must not be negative, got %s", time.Duration(c.MinWindow))
+	}
+	if _, _, err := parseBanDuration(c.BanDuration); err != nil {
+		return fmt.Errorf("bandwidth_quota strike_ban %w", err)
+	}
+	scope := c.Scope
+	if scope == "" {
+		scope = banScopePolicy
+	}
+	if scope != banScopePolicy && scope != banScopeGlobal {
+		return fmt.Errorf("bandwidth_quota strike_ban scope must be %q or %q, got %q", banScopePolicy, banScopeGlobal, c.Scope)
+	}
+	if c.StatusCode != 0 && (c.StatusCode < 400 || c.StatusCode > 599) {
+		return fmt.Errorf("bandwidth_quota strike_ban status_code must be between 400 and 599, got %d", c.StatusCode)
+	}
+	return nil
+}
+
+func (c *StrikeBanConfig) resolve(windows []quotaWindow) (strikePolicy, error) {
+	if c == nil {
+		return strikePolicy{}, nil
+	}
+	if err := c.validate(); err != nil {
+		return strikePolicy{}, err
+	}
+	banDur, permanent, err := parseBanDuration(c.BanDuration)
+	if err != nil {
+		return strikePolicy{}, err
+	}
+	cooldown := time.Duration(c.Cooldown)
+	if cooldown == 0 {
+		// Default cooldown to the shortest qualifying window so retries during
+		// a single breach window never trigger multiple strikes.
+		for _, w := range windows {
+			if w.duration < time.Duration(c.MinWindow) {
+				continue
+			}
+			if cooldown == 0 || w.duration < cooldown {
+				cooldown = w.duration
+			}
+		}
+		if cooldown == 0 {
+			cooldown = 24 * time.Hour
+		}
+	}
+	scope := c.Scope
+	if scope == "" {
+		scope = banScopePolicy
+	}
+	statusCode := c.StatusCode
+	if statusCode == 0 {
+		statusCode = http.StatusForbidden
+	}
+	return strikePolicy{
+		enabled:      true,
+		threshold:    c.Threshold,
+		cooldown:     cooldown,
+		strikeWindow: time.Duration(c.Window),
+		banDuration:  banDur,
+		permanent:    permanent,
+		scope:        scope,
+		statusCode:   statusCode,
+		minWindow:    time.Duration(c.MinWindow),
+	}, nil
+}
+
+func (p strikePolicy) matchesViolations(violations []violation) bool {
+	if !p.enabled || len(violations) == 0 {
+		return false
+	}
+	if p.minWindow == 0 {
+		return true
+	}
+	for _, v := range violations {
+		if v.window.duration >= p.minWindow {
+			return true
+		}
+	}
+	return false
+}
+
+// parseBanDuration parses "permanent", "0", or a Caddy duration (e.g. "30d", "720h").
+// Empty string defaults to permanent.
+func parseBanDuration(raw string) (time.Duration, bool, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "permanent" || s == "forever" || s == "0" {
+		return 0, true, nil
+	}
+	d, err := caddy.ParseDuration(s)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid ban_duration %q: %w", raw, err)
+	}
+	if d <= 0 {
+		return 0, false, fmt.Errorf("ban_duration must be positive or 'permanent', got %q", raw)
+	}
+	return d, false, nil
+}
+
+func parseStrikeBanCaddyfile(d *caddyfile.Dispenser) (*StrikeBanConfig, error) {
+	if d.NextArg() {
+		return nil, d.ArgErr()
+	}
+	cfg := &StrikeBanConfig{}
+	for nesting := d.Nesting(); d.NextBlock(nesting); {
+		switch d.Val() {
+		case "threshold":
+			v, err := parseIntegerArgument(d)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Threshold = v
+		case "cooldown":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return nil, d.Errf("invalid strike_ban cooldown %q: %v", d.Val(), err)
+			}
+			cfg.Cooldown = caddy.Duration(dur)
+			if d.NextArg() {
+				return nil, d.ArgErr()
+			}
+		case "window":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			raw := strings.ToLower(strings.TrimSpace(d.Val()))
+			if raw == "permanent" || raw == "forever" || raw == "0" {
+				cfg.Window = 0
+			} else {
+				dur, err := caddy.ParseDuration(raw)
+				if err != nil {
+					return nil, d.Errf("invalid strike_ban window %q: %v", d.Val(), err)
+				}
+				cfg.Window = caddy.Duration(dur)
+			}
+			if d.NextArg() {
+				return nil, d.ArgErr()
+			}
+		case "ban_duration":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			cfg.BanDuration = d.Val()
+			if d.NextArg() {
+				return nil, d.ArgErr()
+			}
+		case "scope":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			cfg.Scope = strings.ToLower(d.Val())
+			if d.NextArg() {
+				return nil, d.ArgErr()
+			}
+		case "status_code":
+			v, err := parseIntegerArgument(d)
+			if err != nil {
+				return nil, err
+			}
+			cfg.StatusCode = v
+		case "min_window":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return nil, d.Errf("invalid strike_ban min_window %q: %v", d.Val(), err)
+			}
+			cfg.MinWindow = caddy.Duration(dur)
+			if d.NextArg() {
+				return nil, d.ArgErr()
+			}
+		default:
+			return nil, d.Errf("unrecognized strike_ban option: %s", d.Val())
+		}
+	}
+	return cfg, nil
+}
+
+type strikeRecord struct {
+	Strikes []int64 `json:"strikes"`
+}
+
+type banRecord struct {
+	Prefix    string `json:"prefix"`
+	Policy    string `json:"policy"`
+	Scope     string `json:"scope"`
+	BannedAt  int64  `json:"banned_at"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	Permanent bool   `json:"permanent"`
+	Strikes   int    `json:"strikes"`
+	Reason    string `json:"reason"`
+	LastUA    string `json:"last_ua,omitempty"`
+}
+
+func (b banRecord) expiredAt(now time.Time) bool {
+	return !b.Permanent && b.ExpiresAt > 0 && now.Unix() >= b.ExpiresAt
+}
+
+type strikeOutcome struct {
+	StrikeRecorded bool
+	StrikeCount    int
+	BannedNow      bool
+	Ban            banRecord
+}
+
+func normalizePolicyName(policy string) string {
+	p := strings.TrimSpace(policy)
+	if p == "" {
+		return defaultPolicyName
+	}
+	return p
+}
+
+// policyUsagePrefix scopes usage keys per policy while keeping the "default"
+// policy 100% wire-compatible with existing production bandwidth-quota.db files.
+func policyUsagePrefix(policy, prefix string) string {
+	policy = normalizePolicyName(policy)
+	if policy == defaultPolicyName {
+		return prefix
+	}
+	return policy + "|" + prefix
+}
+
+func strikeKey(policy, prefix string) string {
+	return normalizePolicyName(policy) + "\x00" + prefix
+}
+
+// loadStrikesAndBansLocked synchronously loads strikes-v1 and bans-v1 during
+// open() so active bans take effect immediately on restart, before async
+// usage history scanning completes.
+func (m *usageManager) loadStrikesAndBansLocked() error {
+	if m.db == nil {
+		return errNoDatabase
+	}
+	now := m.now()
+	loadedStrikes := make(map[string]strikeRecord)
+	loadedBans := make(map[string]banRecord)
+	var expiredBanKeys [][]byte
+
+	err := m.db.View(func(tx *bolt.Tx) error {
+		if sb := tx.Bucket(strikesBucketName); sb != nil {
+			if err := sb.ForEach(func(k, v []byte) error {
+				var rec strikeRecord
+				if err := json.Unmarshal(v, &rec); err != nil {
+					return nil
+				}
+				if len(rec.Strikes) > 0 {
+					loadedStrikes[string(k)] = rec
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		if bb := tx.Bucket(bansBucketName); bb != nil {
+			if err := bb.ForEach(func(k, v []byte) error {
+				var rec banRecord
+				if err := json.Unmarshal(v, &rec); err != nil {
+					return nil
+				}
+				if rec.expiredAt(now) {
+					expiredBanKeys = append(expiredBanKeys, append([]byte(nil), k...))
+					return nil
+				}
+				loadedBans[string(k)] = rec
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	for k, rec := range loadedStrikes {
+		if _, exists := m.strikes[k]; !exists {
+			m.strikes[k] = rec
+		}
+	}
+	for k, rec := range loadedBans {
+		if _, exists := m.bans[k]; !exists {
+			m.bans[k] = rec
+		}
+	}
+	m.mu.Unlock()
+
+	if len(expiredBanKeys) > 0 {
+		_ = m.db.Update(func(tx *bolt.Tx) error {
+			if bb := tx.Bucket(bansBucketName); bb != nil {
+				for _, k := range expiredBanKeys {
+					_ = bb.Delete(k)
+				}
+			}
+			return nil
+		})
+	}
+	return nil
+}
+
+// checkBan returns the active ban for (policy, prefix), lazily expiring stale
+// finite-TTL bans.
+func (m *usageManager) checkBan(policy, prefix string) (banRecord, bool) {
+	key := strikeKey(policy, prefix)
+	now := m.now()
+
+	m.mu.Lock()
+	rec, ok := m.bans[key]
+	if !ok {
+		m.mu.Unlock()
+		return banRecord{}, false
+	}
+	if rec.expiredAt(now) {
+		delete(m.bans, key)
+		m.mu.Unlock()
+		m.deleteBanKey(key)
+		return banRecord{}, false
+	}
+	m.mu.Unlock()
+	return rec, true
+}
+
+// recordStrike evaluates a quota breach under strikePolicy. It is idempotent
+// inside sp.cooldown so repeated retries during the same 24h breach never
+// falsely advance the strike count.
+func (m *usageManager) recordStrike(policy, prefix string, sp strikePolicy, ua string) strikeOutcome {
+	if !sp.enabled {
+		return strikeOutcome{}
+	}
+	policy = normalizePolicyName(policy)
+	key := strikeKey(policy, prefix)
+	now := m.now()
+	nowUnix := now.Unix()
+
+	m.mu.Lock()
+	if existing, ok := m.bans[key]; ok && !existing.expiredAt(now) {
+		m.mu.Unlock()
+		return strikeOutcome{BannedNow: false, Ban: existing}
+	}
+
+	sr := m.strikes[key]
+	// Prune strikes older than strikeWindow (if bounded).
+	if sp.strikeWindow > 0 && len(sr.Strikes) > 0 {
+		cutoff := now.Add(-sp.strikeWindow).Unix()
+		kept := sr.Strikes[:0]
+		for _, ts := range sr.Strikes {
+			if ts >= cutoff {
+				kept = append(kept, ts)
+			}
+		}
+		sr.Strikes = kept
+	}
+
+	// Enforce cooldown so retries within the same breach window do not double-count.
+	if len(sr.Strikes) > 0 {
+		last := sr.Strikes[len(sr.Strikes)-1]
+		if nowUnix-last < int64(sp.cooldown/time.Second) {
+			count := len(sr.Strikes)
+			m.mu.Unlock()
+			return strikeOutcome{StrikeRecorded: false, StrikeCount: count}
+		}
+	}
+
+	sr.Strikes = append(sr.Strikes, nowUnix)
+	m.strikes[key] = sr
+	count := len(sr.Strikes)
+
+	outcome := strikeOutcome{
+		StrikeRecorded: true,
+		StrikeCount:    count,
+	}
+
+	var newBan *banRecord
+	if count >= sp.threshold {
+		ban := banRecord{
+			Prefix:    prefix,
+			Policy:    policy,
+			Scope:     sp.scope,
+			BannedAt:  nowUnix,
+			Permanent: sp.permanent,
+			Strikes:   count,
+			Reason:    "quota_repeat_offender",
+			LastUA:    truncateUA(ua, 128),
+		}
+		if !sp.permanent {
+			ban.ExpiresAt = now.Add(sp.banDuration).Unix()
+		}
+		m.bans[key] = ban
+		newBan = &ban
+		outcome.BannedNow = true
+		outcome.Ban = ban
+	}
+	srCopy := strikeRecord{Strikes: append([]int64(nil), sr.Strikes...)}
+	m.mu.Unlock()
+
+	// Persist immediately so strikes & bans survive abrupt restarts.
+	m.persistStrikeAndBan(key, srCopy, newBan)
+	return outcome
+}
+
+func (m *usageManager) upsertBan(rec banRecord) {
+	key := strikeKey(rec.Policy, rec.Prefix)
+	m.mu.Lock()
+	m.bans[key] = rec
+	m.mu.Unlock()
+	m.persistStrikeAndBan(key, strikeRecord{}, &rec)
+}
+
+func (m *usageManager) removeBan(policy, prefix string, clearStrikes bool) int {
+	m.mu.Lock()
+	var removedKeys []string
+	if policy == "" {
+		for k, rec := range m.bans {
+			if rec.Prefix == prefix {
+				delete(m.bans, k)
+				removedKeys = append(removedKeys, k)
+			}
+		}
+		if clearStrikes {
+			for k := range m.strikes {
+				if strings.HasSuffix(k, "\x00"+prefix) {
+					delete(m.strikes, k)
+					removedKeys = append(removedKeys, k)
+				}
+			}
+		}
+	} else {
+		key := strikeKey(policy, prefix)
+		if _, ok := m.bans[key]; ok {
+			delete(m.bans, key)
+			removedKeys = append(removedKeys, key)
+		}
+		if clearStrikes {
+			delete(m.strikes, key)
+		}
+	}
+	m.mu.Unlock()
+
+	if len(removedKeys) > 0 || clearStrikes {
+		_ = m.updateDB(func(tx *bolt.Tx) error {
+			bb := tx.Bucket(bansBucketName)
+			sb := tx.Bucket(strikesBucketName)
+			for _, k := range removedKeys {
+				if bb != nil {
+					_ = bb.Delete([]byte(k))
+				}
+				if clearStrikes && sb != nil {
+					_ = sb.Delete([]byte(k))
+				}
+			}
+			if clearStrikes && policy != "" && sb != nil {
+				_ = sb.Delete([]byte(strikeKey(policy, prefix)))
+			}
+			return nil
+		})
+	}
+	return len(removedKeys)
+}
+
+func (m *usageManager) listBans(policy string, now time.Time) []banRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]banRecord, 0, len(m.bans))
+	for _, rec := range m.bans {
+		if rec.expiredAt(now) {
+			continue
+		}
+		if policy != "" && rec.Policy != policy {
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func (m *usageManager) activeBansCount(policy string) int {
+	now := m.now()
+	policy = normalizePolicyName(policy)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, rec := range m.bans {
+		if rec.Policy == policy && !rec.expiredAt(now) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *usageManager) persistStrikeAndBan(key string, sr strikeRecord, ban *banRecord) {
+	err := m.updateDB(func(tx *bolt.Tx) error {
+		if len(sr.Strikes) > 0 {
+			sb, err := tx.CreateBucketIfNotExists(strikesBucketName)
+			if err != nil {
+				return err
+			}
+			raw, err := json.Marshal(sr)
+			if err != nil {
+				return err
+			}
+			if err := sb.Put([]byte(key), raw); err != nil {
+				return err
+			}
+		}
+		if ban != nil {
+			bb, err := tx.CreateBucketIfNotExists(bansBucketName)
+			if err != nil {
+				return err
+			}
+			raw, err := json.Marshal(*ban)
+			if err != nil {
+				return err
+			}
+			if err := bb.Put([]byte(key), raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errNoDatabase) {
+		m.logPersistenceError(err)
+	}
+}
+
+func (m *usageManager) deleteBanKey(key string) {
+	err := m.updateDB(func(tx *bolt.Tx) error {
+		if bb := tx.Bucket(bansBucketName); bb != nil {
+			return bb.Delete([]byte(key))
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errNoDatabase) {
+		m.logPersistenceError(err)
+	}
+}
+
+func (m *usageManager) pruneExpiredBansLocked(now time.Time) []string {
+	var expired []string
+	for k, rec := range m.bans {
+		if rec.expiredAt(now) {
+			delete(m.bans, k)
+			expired = append(expired, k)
+		}
+	}
+	return expired
+}
+
+func truncateUA(ua string, max int) string {
+	if len(ua) <= max {
+		return ua
+	}
+	return ua[:max]
+}
+
+// snapshotStrikesAndBans copies live strikes and active bans into a snapshot
+// database during rotation compaction.
+func (m *usageManager) snapshotStrikesAndBans(db *bolt.DB, now time.Time) error {
+	m.mu.Lock()
+	strikesCopy := make(map[string]strikeRecord, len(m.strikes))
+	for k, v := range m.strikes {
+		strikesCopy[k] = strikeRecord{Strikes: append([]int64(nil), v.Strikes...)}
+	}
+	bansCopy := make(map[string]banRecord, len(m.bans))
+	for k, v := range m.bans {
+		if !v.expiredAt(now) {
+			bansCopy[k] = v
+		}
+	}
+	m.mu.Unlock()
+
+	return db.Update(func(tx *bolt.Tx) error {
+		sb, err := tx.CreateBucketIfNotExists(strikesBucketName)
+		if err != nil {
+			return err
+		}
+		for k, v := range strikesCopy {
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			if err := sb.Put([]byte(k), raw); err != nil {
+				return err
+			}
+		}
+		bb, err := tx.CreateBucketIfNotExists(bansBucketName)
+		if err != nil {
+			return err
+		}
+		for k, v := range bansCopy {
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			if err := bb.Put([]byte(k), raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func lookupActiveBansCount(path, policy string) int {
+	managerRegistry.Lock()
+	ref := managerRegistry.managers[path]
+	managerRegistry.Unlock()
+	if ref == nil {
+		return 0
+	}
+	return ref.manager.activeBansCount(policy)
+}
+
+func parseIntegerArgument(dispenser *caddyfile.Dispenser) (int, error) {
+	if !dispenser.NextArg() {
+		return 0, dispenser.ArgErr()
+	}
+	value, err := strconv.Atoi(dispenser.Val())
+	if err != nil {
+		return 0, dispenser.Errf("invalid integer %q: %v", dispenser.Val(), err)
+	}
+	if dispenser.NextArg() {
+		return 0, dispenser.ArgErr()
+	}
+	return value, nil
+}
+
+func logBanFields(ban banRecord) []zap.Field {
+	return []zap.Field{
+		zap.String("policy", ban.Policy),
+		zap.String("client_prefix", ban.Prefix),
+		zap.String("ban_scope", ban.Scope),
+		zap.Bool("permanent", ban.Permanent),
+		zap.Int64("expires_at", ban.ExpiresAt),
+		zap.Int("strike_count", ban.Strikes),
+	}
+}

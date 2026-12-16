@@ -1,0 +1,398 @@
+package argus
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/oschwald/maxminddb-golang"
+	"go.uber.org/zap"
+)
+
+const (
+	mmdbModeMonitor = "monitor"
+	mmdbModeEnforce = "enforce"
+)
+
+// MMDBConfig configures a general MaxMind DB (`.mmdb`) lookup stage inside `argus`.
+// It works with any MMDB schema (e.g. BanDream `reasons_str`, GeoIP2/GeoLite2
+// `country.iso_code` or `autonomous_system_number`, or custom IP reputation DBs).
+type MMDBConfig struct {
+	// Name identifies this MMDB lookup in logs, metrics, and default Caddy var names.
+	Name string `json:"name"`
+	// DBPath is the path to the `.mmdb` file (hot-reloaded on change/atomic rename).
+	DBPath string `json:"db_path"`
+	// DatabaseType optionally enforces Metadata.DatabaseType on load and hot-reload.
+	DatabaseType string `json:"database_type,omitempty"`
+	// Field is an optional dot-separated path into the MMDB record map
+	// (e.g. "reasons_str", "country.iso_code", "autonomous_system_number").
+	// When empty, any non-empty MMDB record is treated as a match.
+	Field string `json:"field,omitempty"`
+	// Delimiter optionally splits extracted string values (e.g. ":" for colon-delimited tags).
+	Delimiter string `json:"delimiter,omitempty"`
+	// Mode is "monitor" (default: shadow-log + set Caddy vars) or "enforce" (block).
+	Mode string `json:"mode,omitempty"`
+	// MatchPrefixes restricts matches to extracted values having any of these prefixes.
+	MatchPrefixes []string `json:"match_prefixes,omitempty"`
+	// MatchValues restricts matches to extracted values equal to any of these values.
+	MatchValues []string `json:"match_values,omitempty"`
+	// IgnorePrefixes excludes extracted values matching any of these prefixes.
+	IgnorePrefixes []string `json:"ignore_prefixes,omitempty"`
+	// IgnoreValues excludes extracted values equal to any of these values.
+	IgnoreValues []string `json:"ignore_values,omitempty"`
+	// Invert negates the match result (e.g. allow-list by country/ASN and match everything else).
+	Invert bool `json:"invert,omitempty"`
+	// VarPrefix sets the prefix for Caddy request variables:
+	//   <prefix>_matched (bool), <prefix>_values (string), <prefix>_action (string).
+	// Defaults to Name.
+	VarPrefix string `json:"var_prefix,omitempty"`
+	// StatusCode is the HTTP status returned when enforced (default 403).
+	StatusCode int `json:"status_code,omitempty"`
+}
+
+func (c *MMDBConfig) normalizeAndValidate() error {
+	if c == nil {
+		return nil
+	}
+	c.Name = strings.TrimSpace(c.Name)
+	if c.Name == "" {
+		return fmt.Errorf("mmdb name is required")
+	}
+	c.DBPath = strings.TrimSpace(c.DBPath)
+	if c.DBPath == "" {
+		return fmt.Errorf("mmdb %q: db_path is required", c.Name)
+	}
+	if c.Mode == "" {
+		c.Mode = mmdbModeMonitor
+	}
+	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
+	switch c.Mode {
+	case mmdbModeMonitor, mmdbModeEnforce:
+	default:
+		return fmt.Errorf("mmdb %q: mode must be %q or %q, got %q", c.Name, mmdbModeMonitor, mmdbModeEnforce, c.Mode)
+	}
+	if c.StatusCode == 0 {
+		c.StatusCode = 403
+	}
+	if c.StatusCode < 400 || c.StatusCode > 599 {
+		return fmt.Errorf("mmdb %q: status_code must be between 400 and 599, got %d", c.Name, c.StatusCode)
+	}
+	if strings.TrimSpace(c.VarPrefix) == "" {
+		c.VarPrefix = c.Name
+	}
+	return nil
+}
+
+// mmdbMatch is the evaluated result of an MMDB lookup for one request.
+type mmdbMatch struct {
+	Values        []string
+	ValuesStr     string
+	Matched       bool
+	ShouldEnforce bool
+}
+
+// evaluate applies field extraction, ignore/match filters, inversion, and mode
+// policy to a decoded MMDB record (which may be nil when the IP is absent).
+func (c *MMDBConfig) evaluate(record any) mmdbMatch {
+	values := extractMMDBValues(record, c.Field, c.Delimiter)
+	filtered := make([]string, 0, len(values))
+	for _, v := range values {
+		if matchesAnyExact(v, c.IgnoreValues) || matchesAnyPrefix(v, c.IgnorePrefixes) {
+			continue
+		}
+		filtered = append(filtered, v)
+	}
+
+	hasFilter := len(c.MatchValues) > 0 || len(c.MatchPrefixes) > 0
+	var matchedVals []string
+	if len(filtered) > 0 {
+		if !hasFilter {
+			matchedVals = filtered
+		} else {
+			for _, v := range filtered {
+				if matchesAnyExact(v, c.MatchValues) || matchesAnyPrefix(v, c.MatchPrefixes) {
+					matchedVals = append(matchedVals, v)
+				}
+			}
+		}
+	}
+
+	rawHit := len(matchedVals) > 0
+	if c.Invert {
+		if rawHit {
+			return mmdbMatch{Matched: false}
+		}
+		valStr := joinValues(filtered, c.Delimiter)
+		if valStr == "" {
+			valStr = "not_matched"
+		}
+		return mmdbMatch{
+			Values:        filtered,
+			ValuesStr:     valStr,
+			Matched:       true,
+			ShouldEnforce: c.Mode == mmdbModeEnforce,
+		}
+	}
+
+	if !rawHit {
+		// If the IP had non-ignored values in the DB, expose them in monitor
+		// mode only when no explicit match filter narrowed the trigger.
+		return mmdbMatch{Matched: false}
+	}
+
+	return mmdbMatch{
+		Values:        matchedVals,
+		ValuesStr:     joinValues(matchedVals, c.Delimiter),
+		Matched:       true,
+		ShouldEnforce: c.Mode == mmdbModeEnforce,
+	}
+}
+
+func joinValues(vals []string, delim string) string {
+	if delim == "" {
+		delim = ","
+	}
+	return strings.Join(vals, delim)
+}
+
+// extractMMDBValues walks an optional dot-separated field path inside a decoded
+// MMDB record and returns stringified leaf values. When fieldPath is empty, any
+// non-empty record yields ["matched"].
+func extractMMDBValues(record any, fieldPath, delimiter string) []string {
+	if isEmptyRecord(record) {
+		return nil
+	}
+	if strings.TrimSpace(fieldPath) == "" {
+		return []string{"matched"}
+	}
+	parts := strings.Split(fieldPath, ".")
+	var raw []string
+	walkField(record, parts, &raw)
+	if len(raw) == 0 {
+		return nil
+	}
+	if delimiter == "" {
+		return raw
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		for _, tok := range strings.Split(item, delimiter) {
+			tok = strings.TrimSpace(tok)
+			if tok != "" {
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+func walkField(cur any, path []string, out *[]string) {
+	if cur == nil {
+		return
+	}
+	if len(path) == 0 {
+		appendScalar(cur, out)
+		return
+	}
+	switch node := cur.(type) {
+	case map[string]any:
+		next, ok := node[path[0]]
+		if !ok {
+			return
+		}
+		walkField(next, path[1:], out)
+	case []any:
+		for _, elem := range node {
+			walkField(elem, path, out)
+		}
+	}
+}
+
+func appendScalar(v any, out *[]string) {
+	switch val := v.(type) {
+	case string:
+		if s := strings.TrimSpace(val); s != "" {
+			*out = append(*out, s)
+		}
+	case []any:
+		for _, elem := range val {
+			appendScalar(elem, out)
+		}
+	case bool:
+		*out = append(*out, strconv.FormatBool(val))
+	case int:
+		*out = append(*out, strconv.Itoa(val))
+	case int32:
+		*out = append(*out, strconv.FormatInt(int64(val), 10))
+	case int64:
+		*out = append(*out, strconv.FormatInt(val, 10))
+	case uint:
+		*out = append(*out, strconv.FormatUint(uint64(val), 10))
+	case uint16:
+		*out = append(*out, strconv.FormatUint(uint64(val), 10))
+	case uint32:
+		*out = append(*out, strconv.FormatUint(uint64(val), 10))
+	case uint64:
+		*out = append(*out, strconv.FormatUint(val, 10))
+	case float32:
+		*out = append(*out, strconv.FormatFloat(float64(val), 'f', -1, 32))
+	case float64:
+		*out = append(*out, strconv.FormatFloat(val, 'f', -1, 64))
+	default:
+		if s := strings.TrimSpace(fmt.Sprint(val)); s != "" {
+			*out = append(*out, s)
+		}
+	}
+}
+
+func isEmptyRecord(record any) bool {
+	if record == nil {
+		return true
+	}
+	switch v := record.(type) {
+	case map[string]any:
+		return len(v) == 0
+	case []any:
+		return len(v) == 0
+	case string:
+		return strings.TrimSpace(v) == ""
+	default:
+		return false
+	}
+}
+
+func matchesAnyPrefix(val string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if p != "" && strings.HasPrefix(val, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnyExact(val string, targets []string) bool {
+	for _, t := range targets {
+		if t != "" && val == t {
+			return true
+		}
+	}
+	return false
+}
+
+// mmdbReader wraps a hot-reloadable maxminddb.Reader protected by an RWMutex so
+// concurrent Lookup calls never access a closed mmap during reload or shutdown.
+type mmdbReader struct {
+	path         string
+	expectedType string
+	logger       *zap.Logger
+
+	mu         sync.RWMutex
+	reader     *maxminddb.Reader
+	buildEpoch atomic.Uint64
+	nodeCount  atomic.Uint64
+
+	watcher *fileWatcher
+}
+
+func newMMDBReader(path, expectedType string, logger *zap.Logger) (*mmdbReader, error) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	r := &mmdbReader{
+		path:         path,
+		expectedType: expectedType,
+		logger:       logger,
+	}
+	if err := r.reload(); err != nil {
+		return nil, err
+	}
+	w, err := newFileWatcher(path, logger, func() {
+		if err := r.reload(); err != nil {
+			r.logger.Warn("MMDB hot-reload failed; keeping previous database",
+				zap.String("path", r.path),
+				zap.Error(err),
+			)
+		}
+	})
+	if err != nil {
+		logger.Warn("unable to watch MMDB file for hot-reload",
+			zap.String("path", path),
+			zap.Error(err),
+		)
+	} else {
+		r.watcher = w
+	}
+	return r, nil
+}
+
+func (r *mmdbReader) reload() error {
+	next, err := maxminddb.Open(r.path)
+	if err != nil {
+		return fmt.Errorf("open MMDB %q: %w", r.path, err)
+	}
+	meta := next.Metadata
+	if r.expectedType != "" && meta.DatabaseType != r.expectedType {
+		_ = next.Close()
+		return fmt.Errorf("unexpected MMDB database_type %q in %q (expected %q)", meta.DatabaseType, r.path, r.expectedType)
+	}
+
+	r.mu.Lock()
+	old := r.reader
+	r.reader = next
+	r.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
+	r.buildEpoch.Store(uint64(meta.BuildEpoch))
+	r.nodeCount.Store(uint64(meta.NodeCount))
+	r.logger.Info("MMDB loaded",
+		zap.String("path", r.path),
+		zap.String("database_type", meta.DatabaseType),
+		zap.Uint("nodes", meta.NodeCount),
+		zap.Uint("build_epoch", meta.BuildEpoch),
+	)
+	return nil
+}
+
+// Lookup queries addr in the active MMDB and decodes any matching record into a
+// generic value (typically map[string]any). Returns (nil, nil) on a miss.
+func (r *mmdbReader) Lookup(addr netip.Addr) (any, error) {
+	if r == nil {
+		return nil, nil
+	}
+	ip := net.IP(addr.Unmap().AsSlice())
+	r.mu.RLock()
+	reader := r.reader
+	if reader == nil {
+		r.mu.RUnlock()
+		return nil, nil
+	}
+	var record any
+	err := reader.Lookup(ip, &record)
+	r.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+func (r *mmdbReader) Close() {
+	if r == nil {
+		return
+	}
+	if r.watcher != nil {
+		r.watcher.Close()
+	}
+	r.mu.Lock()
+	old := r.reader
+	r.reader = nil
+	r.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+}
