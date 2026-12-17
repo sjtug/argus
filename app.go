@@ -17,6 +17,7 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/phemmer/go-iptrie"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 func init() {
@@ -30,20 +31,35 @@ func init() {
 type App struct {
 	logger *zap.Logger
 
-	mu         sync.Mutex
-	ipSets     resourcePool[*ipSet]
-	dnsSets    resourcePool[*dnsSet]
-	mmdbs      resourcePool[*mmdbReader]
-	ruleSets   resourcePool[*ruleSet]
-	managers   map[string]*refEntry[*usageManager]
-	logWriters map[string]*refEntry[*logWriter]
+	mu          sync.Mutex
+	ipSets      resourcePool[*ipSet]
+	dnsSets     resourcePool[*dnsSet]
+	mmdbs       resourcePool[*mmdbReader]
+	ruleSets    resourcePool[*ruleSet]
+	managers    map[string]*refEntry[*usageManager]
+	logWriters  map[string]*refEntry[*logWriter]
+	policyViews map[string][]*quotaPolicyView
 	// One pool reference per App (not per route) keeps exclusive files open
 	// while Caddy provisions a replacement before stopping its predecessor.
 	files *caddy.UsagePool
 
+	policyViewSnap atomic.Pointer[map[string]*quotaPolicyView]
+
 	banMu         sync.Mutex
 	globalBans    map[string]banRecord // key: policy + "\x00" + prefix
 	globalBanSnap atomic.Pointer[dynamicBanSnapshot]
+}
+
+// quotaPolicyView exposes a BandwidthQuota policy's bucketing parameters and
+// backing manager to Argus rules for strike-count and utilization-ratio checks.
+type quotaPolicyView struct {
+	policy       string
+	ipv4Prefix   int
+	ipv6Prefix   int
+	windows      []quotaWindow
+	strikeWindow time.Duration
+	whitelist    *ipSet
+	manager      *usageManager
 }
 
 type refEntry[T any] struct {
@@ -136,6 +152,7 @@ func (a *App) initMaps() {
 	a.ruleSets = make(resourcePool[*ruleSet])
 	a.managers = make(map[string]*refEntry[*usageManager])
 	a.logWriters = make(map[string]*refEntry[*logWriter])
+	a.policyViews = make(map[string][]*quotaPolicyView)
 	a.banMu.Lock()
 	a.globalBans = make(map[string]banRecord)
 	a.banMu.Unlock()
@@ -163,6 +180,8 @@ func (a *App) Stop() error {
 		err = errors.Join(err, closeErr)
 		delete(a.logWriters, k)
 	}
+	clear(a.policyViews)
+	a.policyViewSnap.Store(nil)
 	a.banMu.Lock()
 	clear(a.globalBans)
 	a.globalBanSnap.Store(nil)
@@ -511,19 +530,25 @@ func (a *App) ListAllBans(now time.Time) []banRecord {
 // the shared global ban table (when scope == "global") and persisted into all
 // registered usageManagers so it survives restarts.
 func (a *App) AddManualBan(rec banRecord) error {
+	_, err := a.addManualBanNormalized(rec)
+	return err
+}
+
+func (a *App) addManualBanNormalized(rec banRecord) (banRecord, error) {
 	p, err := parsePrefixEntry(rec.Prefix)
 	if err != nil {
-		return err
+		return banRecord{}, err
 	}
 	rec.Prefix = p.String()
 	if rec.Policy == "" {
 		rec.Policy = defaultPolicyName
 	}
+	rec.Policy = normalizePolicyName(rec.Policy)
 	if rec.Scope == "" {
 		rec.Scope = banScopeGlobal
 	}
 	if rec.Scope != banScopePolicy && rec.Scope != banScopeGlobal {
-		return fmt.Errorf("invalid ban scope %q (must be %q or %q)", rec.Scope, banScopePolicy, banScopeGlobal)
+		return banRecord{}, fmt.Errorf("invalid ban scope %q (must be %q or %q)", rec.Scope, banScopePolicy, banScopeGlobal)
 	}
 	if rec.BannedAt == 0 {
 		rec.BannedAt = time.Now().Unix()
@@ -539,7 +564,90 @@ func (a *App) AddManualBan(rec banRecord) error {
 	for _, m := range a.activeManagers() {
 		m.upsertBan(rec)
 	}
-	return nil
+	return rec, nil
+}
+
+// RegisterPolicyView registers a BandwidthQuota policy so Argus v2 rules can
+// evaluate live strike counts and quota utilization ratios before Cerberus.
+func (a *App) RegisterPolicyView(view *quotaPolicyView) {
+	if a == nil || view == nil || view.manager == nil {
+		return
+	}
+	view.policy = normalizePolicyName(view.policy)
+	a.initMaps()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.policyViews[view.policy] = append(a.policyViews[view.policy], view)
+	a.publishPolicyViewsLocked()
+}
+
+// UnregisterPolicyView removes a previously registered BandwidthQuota policy view.
+func (a *App) UnregisterPolicyView(view *quotaPolicyView) {
+	if a == nil || view == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	list := a.policyViews[view.policy]
+	for i, existing := range list {
+		if existing == view {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(a.policyViews, view.policy)
+	} else {
+		a.policyViews[view.policy] = list
+	}
+	a.publishPolicyViewsLocked()
+}
+
+func (a *App) publishPolicyViewsLocked() {
+	if len(a.policyViews) == 0 {
+		a.policyViewSnap.Store(nil)
+		return
+	}
+	snap := make(map[string]*quotaPolicyView, len(a.policyViews))
+	for policy, list := range a.policyViews {
+		if len(list) > 0 {
+			snap[policy] = list[len(list)-1]
+		}
+	}
+	a.policyViewSnap.Store(&snap)
+}
+
+// QueryQuotaSignal reads live active strike count and (when needRatios is true)
+// rolling-window byte utilization ratios for addr under the named policy.
+func (a *App) QueryQuotaSignal(policy string, addr netip.Addr, _ time.Time, needRatios bool) quotaSignal {
+	if a == nil || !addr.IsValid() {
+		return quotaSignal{}
+	}
+	snap := a.policyViewSnap.Load()
+	if snap == nil {
+		return quotaSignal{}
+	}
+	view := (*snap)[normalizePolicyName(policy)]
+	if view == nil || view.manager == nil {
+		return quotaSignal{}
+	}
+	addr = addr.Unmap()
+	if view.whitelist != nil && view.whitelist.Contains(addr) {
+		return quotaSignal{}
+	}
+	bits := view.ipv6Prefix
+	if addr.Is4() {
+		bits = view.ipv4Prefix
+	}
+	prefixKey := netip.PrefixFrom(addr, bits).Masked().String()
+	sig := quotaSignal{
+		Strikes: view.manager.activeStrikes(view.policy, prefixKey, view.strikeWindow),
+	}
+	if needRatios && len(view.windows) > 0 {
+		usageKey := policyUsagePrefix(view.policy, prefixKey)
+		sig.MaxRatio, sig.WindowRatios = view.manager.usageRatios(usageKey, view.windows)
+	}
+	return sig
 }
 
 // DeleteBan removes a dynamic ban from the shared app table and all registered
@@ -678,12 +786,30 @@ func (api AdminAPI) handleBans(w http.ResponseWriter, r *http.Request) error {
 		if !permanent {
 			rec.ExpiresAt = now.Add(dur).Unix()
 		}
-		if err := app.AddManualBan(rec); err != nil {
+		normalized, err := app.addManualBanNormalized(rec)
+		if err != nil {
 			return caddy.APIError{HTTPStatus: http.StatusBadRequest, Err: err}
 		}
+		clientIP := normalized.Prefix
+		if p, parseErr := netip.ParsePrefix(normalized.Prefix); parseErr == nil {
+			clientIP = p.Addr().String()
+		}
+		app.logAdminAudit(r, securityEvent{
+			Level:     zapcore.WarnLevel,
+			Msg:       "manual ban added via Admin API",
+			Component: "argus",
+			Action:    "ban",
+			RuleID:    "admin_ban:" + normalized.Policy,
+			Reason:    normalized.Reason,
+			ClientIP:  clientIP,
+			Status:    http.StatusCreated,
+			Extra: append(logBanFields(normalized),
+				zap.String("source", "admin_api"),
+			),
+		})
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		return json.NewEncoder(w).Encode(rec)
+		return json.NewEncoder(w).Encode(normalized)
 
 	case http.MethodDelete:
 		prefix := strings.TrimSpace(r.URL.Query().Get("prefix"))
@@ -696,9 +822,36 @@ func (api AdminAPI) handleBans(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return caddy.APIError{HTTPStatus: http.StatusBadRequest, Err: err}
 		}
+		canonical := prefix
+		clientIP := prefix
+		if p, parseErr := parsePrefixEntry(prefix); parseErr == nil {
+			canonical = p.String()
+			clientIP = p.Addr().String()
+		}
+		rulePolicy := policy
+		if rulePolicy == "" {
+			rulePolicy = "*"
+		}
+		app.logAdminAudit(r, securityEvent{
+			Level:     zapcore.InfoLevel,
+			Msg:       "ban removed via Admin API",
+			Component: "argus",
+			Action:    "unban",
+			RuleID:    "admin_unban:" + rulePolicy,
+			Reason:    "manual_unban",
+			ClientIP:  clientIP,
+			Status:    http.StatusOK,
+			Extra: []zap.Field{
+				zap.String("policy", policy),
+				zap.String("client_prefix", canonical),
+				zap.Int("removed", removed),
+				zap.Bool("clear_strikes", clearStrikes),
+				zap.String("source", "admin_api"),
+			},
+		})
 		w.Header().Set("Content-Type", "application/json")
 		return json.NewEncoder(w).Encode(map[string]any{
-			"prefix":  prefix,
+			"prefix":  canonical,
 			"policy":  policy,
 			"removed": removed,
 		})

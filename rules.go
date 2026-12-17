@@ -6,15 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
-	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -23,40 +22,50 @@ const (
 	ruleModeScore   = "score"
 )
 
-// Rule defines one request-metadata Argus rule. It supports both legacy
-// JSON rule arrays and structured JSON/YAML request-rule files.
+// Rule defines one legacy v1 request-metadata Argus rule in JSON format.
 type Rule struct {
-	ID          string   `json:"id" yaml:"id"`
-	Description string   `json:"description,omitempty" yaml:"description,omitempty"`
-	Enabled     *bool    `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	Mode        string   `json:"mode,omitempty" yaml:"mode,omitempty"` // "block" (default), "monitor", or "score"
-	Severity    string   `json:"severity,omitempty" yaml:"severity,omitempty"`
-	Score       int      `json:"score,omitempty" yaml:"score,omitempty"`
-	Priority    int      `json:"priority,omitempty" yaml:"priority,omitempty"`
-	StatusCode  int      `json:"status_code,omitempty" yaml:"status_code,omitempty"`
-	Targets     []string `json:"targets,omitempty" yaml:"targets,omitempty"`
-	Pattern     string   `json:"pattern,omitempty" yaml:"pattern,omitempty"`
-	Contains    string   `json:"contains,omitempty" yaml:"contains,omitempty"`
-	PathPrefix  string   `json:"path_prefix,omitempty" yaml:"path_prefix,omitempty"`
-	PathRegex   string   `json:"path_regex,omitempty" yaml:"path_regex,omitempty"`
-	Methods     []string `json:"methods,omitempty" yaml:"methods,omitempty"`
+	ID          string   `json:"id"`
+	Description string   `json:"description,omitempty"`
+	Enabled     *bool    `json:"enabled,omitempty"`
+	Mode        string   `json:"mode,omitempty"` // "block" (default), "monitor", or "score"
+	Severity    string   `json:"severity,omitempty"`
+	Score       int      `json:"score,omitempty"`
+	Priority    int      `json:"priority,omitempty"`
+	StatusCode  int      `json:"status_code,omitempty"`
+	Targets     []string `json:"targets,omitempty"`
+	Pattern     string   `json:"pattern,omitempty"`
+	Contains    string   `json:"contains,omitempty"`
+	PathPrefix  string   `json:"path_prefix,omitempty"`
+	PathRegex   string   `json:"path_regex,omitempty"`
+	Methods     []string `json:"methods,omitempty"`
 	// Phase is accepted for legacy crawler-policy.json compatibility; only
-	// request evaluation exists in v2.
-	Phase int `json:"phase,omitempty" yaml:"phase,omitempty"`
+	// request evaluation exists in Argus.
+	Phase int `json:"phase,omitempty"`
 }
 
 type ruleFileWrapper struct {
-	Rules []Rule `json:"rules" yaml:"rules"`
+	Version  int            `json:"version,omitempty"`
+	Defaults RuleV2Defaults `json:"defaults,omitempty"`
+	Rules    []Rule         `json:"rules"`
 }
 
 type compiledRule struct {
 	raw        Rule
 	mode       string
 	statusCode int
-	re         *regexp.Regexp
-	pathRe     *regexp.Regexp
-	methods    map[string]struct{}
-	targets    []compiledTarget
+
+	// v1 fields
+	re      *regexp.Regexp
+	pathRe  *regexp.Regexp
+	methods map[string]struct{}
+	targets []compiledTarget
+
+	// v2 fields
+	cond          *compiledCondition
+	setVars       map[string]string
+	maxVars       map[string]int
+	logMonitor    bool
+	quotaPolicies map[string]bool
 }
 
 type targetKind int
@@ -184,7 +193,14 @@ func parseTarget(raw string) (compiledTarget, error) {
 	}
 }
 
-func (cr *compiledRule) matches(r *http.Request) bool {
+func (cr *compiledRule) matches(ctx *ruleEvalContext) bool {
+	if cr.cond != nil {
+		return cr.cond.eval(ctx)
+	}
+	r := ctx.req
+	if r == nil {
+		return false
+	}
 	if len(cr.methods) > 0 {
 		if _, ok := cr.methods[r.Method]; !ok {
 			return false
@@ -254,52 +270,106 @@ func (cr *compiledRule) matchTarget(r *http.Request, t compiledTarget) bool {
 	}
 }
 
-// loadRuleFile parses either a JSON array (`[...]`), a JSON object (`{"rules":[...]}`),
-// or a YAML sequence/mapping (`rules: [...]`).
-func loadRuleFile(path string) ([]Rule, error) {
+type loadedRuleFile struct {
+	compiled         []*compiledRule
+	defaultThreshold int
+}
+
+// loadRuleFile parses JSON rule files: either legacy v1 arrays (`[...]`),
+// legacy v1 wrappers (`{"rules":[...]}`), or structured v2 files (`{"version":2,"rules":[...]}`).
+func loadRuleFile(path string) (loadedRuleFile, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read rule file %q: %w", path, err)
+		return loadedRuleFile{}, fmt.Errorf("read rule file %q: %w", path, err)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, nil
-	}
-
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext == ".yaml" || ext == ".yml" {
-		var wrapper ruleFileWrapper
-		if err := yaml.Unmarshal(trimmed, &wrapper); err == nil && wrapper.Rules != nil {
-			return wrapper.Rules, nil
-		}
-		var list []Rule
-		if err := yaml.Unmarshal(trimmed, &list); err != nil {
-			return nil, fmt.Errorf("parse YAML rule file %q: %w", path, err)
-		}
-		return list, nil
+		return loadedRuleFile{}, nil
 	}
 
 	if trimmed[0] == '[' {
 		var list []Rule
 		if err := json.Unmarshal(trimmed, &list); err != nil {
-			return nil, fmt.Errorf("parse JSON rule list %q: %w", path, err)
+			return loadedRuleFile{}, fmt.Errorf("parse JSON rule list %q: %w", path, err)
 		}
-		return list, nil
+		compiled, err := compileV1Rules(path, list)
+		if err != nil {
+			return loadedRuleFile{}, err
+		}
+		return loadedRuleFile{compiled: compiled}, nil
 	}
-	var wrapper ruleFileWrapper
-	if err := json.Unmarshal(trimmed, &wrapper); err != nil {
-		return nil, fmt.Errorf("parse JSON rule file %q: %w", path, err)
+
+	var probe struct {
+		Version int `json:"version"`
 	}
-	return wrapper.Rules, nil
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: %w", path, err)
+	}
+
+	switch probe.Version {
+	case 0, 1:
+		var wrapper ruleFileWrapper
+		if err := json.Unmarshal(trimmed, &wrapper); err != nil {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: %w", path, err)
+		}
+		compiled, err := compileV1Rules(path, wrapper.Rules)
+		if err != nil {
+			return loadedRuleFile{}, err
+		}
+		return loadedRuleFile{
+			compiled:         compiled,
+			defaultThreshold: wrapper.Defaults.AnomalyThreshold,
+		}, nil
+	case 2:
+		var v2 RuleFileV2
+		if err := json.Unmarshal(trimmed, &v2); err != nil {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON v2 rule file %q: %w", path, err)
+		}
+		var compiled []*compiledRule
+		for _, r := range v2.Rules {
+			cr, err := compileRuleV2(r)
+			if err != nil {
+				return loadedRuleFile{}, fmt.Errorf("%s: %w", path, err)
+			}
+			if cr != nil {
+				compiled = append(compiled, cr)
+			}
+		}
+		return loadedRuleFile{
+			compiled:         compiled,
+			defaultThreshold: v2.Defaults.AnomalyThreshold,
+		}, nil
+	default:
+		return loadedRuleFile{}, fmt.Errorf("%s: unsupported rule file version %d", path, probe.Version)
+	}
 }
 
-// ruleSet manages hot-reloaded compiled rules across one or more rule files.
+func compileV1Rules(path string, rawRules []Rule) ([]*compiledRule, error) {
+	var compiled []*compiledRule
+	for _, r := range rawRules {
+		cr, err := compileRule(r)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if cr != nil {
+			compiled = append(compiled, cr)
+		}
+	}
+	return compiled, nil
+}
+
+type ruleSnapshot struct {
+	rules            []*compiledRule
+	defaultThreshold int
+}
+
+// ruleSet manages hot-reloaded compiled rules across one or more JSON rule files.
 type ruleSet struct {
 	paths        []string
 	logger       *zap.Logger
 	reloadMu     sync.Mutex // any one of the file watchers may trigger a full rebuild
 	reloadErrors atomic.Uint64
-	rules        atomic.Pointer[[]*compiledRule]
+	snap         atomic.Pointer[ruleSnapshot]
 	watchers     []*fileWatcher
 }
 
@@ -338,26 +408,25 @@ func (rs *ruleSet) reload() error {
 	rs.reloadMu.Lock()
 	defer rs.reloadMu.Unlock()
 	var compiled []*compiledRule
+	defaultThreshold := 0
 	for _, p := range rs.paths {
-		rawRules, err := loadRuleFile(p)
+		loaded, err := loadRuleFile(p)
 		if err != nil {
 			return err
 		}
-		for _, r := range rawRules {
-			cr, err := compileRule(r)
-			if err != nil {
-				return fmt.Errorf("%s: %w", p, err)
-			}
-			if cr != nil {
-				compiled = append(compiled, cr)
-			}
+		if loaded.defaultThreshold > 0 {
+			defaultThreshold = loaded.defaultThreshold
 		}
+		compiled = append(compiled, loaded.compiled...)
 	}
 	// Highest priority first; preserve file order on ties.
 	sort.SliceStable(compiled, func(i, j int) bool {
 		return compiled[i].raw.Priority > compiled[j].raw.Priority
 	})
-	rs.rules.Store(&compiled)
+	rs.snap.Store(&ruleSnapshot{
+		rules:            compiled,
+		defaultThreshold: defaultThreshold,
+	})
 	rs.logger.Info("Argus rules loaded",
 		zap.Int("files", len(rs.paths)),
 		zap.Int("rules", len(compiled)),
@@ -367,6 +436,7 @@ func (rs *ruleSet) reload() error {
 
 type ruleEvalResult struct {
 	Blocked     bool
+	Allowed     bool
 	Monitored   []*compiledRule
 	MatchedRule *compiledRule
 	TotalScore  int
@@ -374,16 +444,23 @@ type ruleEvalResult struct {
 }
 
 func (rs *ruleSet) Evaluate(r *http.Request, anomalyThreshold int) ruleEvalResult {
-	if rs == nil {
+	return rs.EvaluateContext(&ruleEvalContext{req: r}, anomalyThreshold)
+}
+
+func (rs *ruleSet) EvaluateContext(ctx *ruleEvalContext, anomalyThreshold int) ruleEvalResult {
+	if rs == nil || ctx == nil {
 		return ruleEvalResult{}
 	}
-	ptr := rs.rules.Load()
-	if ptr == nil || len(*ptr) == 0 {
+	snap := rs.snap.Load()
+	if snap == nil || len(snap.rules) == 0 {
 		return ruleEvalResult{}
+	}
+	if anomalyThreshold <= 0 {
+		anomalyThreshold = snap.defaultThreshold
 	}
 	var res ruleEvalResult
-	for _, cr := range *ptr {
-		if !cr.matches(r) {
+	for _, cr := range snap.rules {
+		if !cr.matches(ctx) {
 			continue
 		}
 		switch cr.mode {
@@ -393,10 +470,32 @@ func (rs *ruleSet) Evaluate(r *http.Request, anomalyThreshold int) ruleEvalResul
 			res.TotalScore += cr.raw.Score
 			res.StatusCode = cr.statusCode
 			return res
+		case ruleActionAllow:
+			if cr.logMonitor {
+				res.Monitored = append(res.Monitored, cr)
+			}
+			res.Allowed = true
+			res.MatchedRule = cr
+			return res
 		case ruleModeMonitor:
 			res.Monitored = append(res.Monitored, cr)
+		case ruleActionSetVar:
+			if ctx.req != nil {
+				for k, v := range cr.setVars {
+					caddyhttp.SetVar(ctx.req.Context(), k, v)
+				}
+				for k, v := range cr.maxVars {
+					applyMaxVar(ctx.req, k, v)
+				}
+			}
+			if cr.logMonitor {
+				res.Monitored = append(res.Monitored, cr)
+			}
 		case ruleModeScore:
 			res.TotalScore += cr.raw.Score
+			if cr.logMonitor {
+				res.Monitored = append(res.Monitored, cr)
+			}
 			if res.MatchedRule == nil {
 				res.MatchedRule = cr
 			}
@@ -415,11 +514,11 @@ func (rs *ruleSet) Count() int {
 	if rs == nil {
 		return 0
 	}
-	ptr := rs.rules.Load()
-	if ptr == nil {
+	snap := rs.snap.Load()
+	if snap == nil {
 		return 0
 	}
-	return len(*ptr)
+	return len(snap.rules)
 }
 
 func (rs *ruleSet) Close() {

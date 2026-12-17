@@ -410,6 +410,31 @@ func (m *usageManager) checkBan(policy, prefix string) (banRecord, bool) {
 	return banRecord{}, false
 }
 
+// activeStrikes returns the number of unexpired strikes recorded for (policy, prefix).
+func (m *usageManager) activeStrikes(policy, prefix string, window time.Duration) int {
+	policy = normalizePolicyName(policy)
+	key := strikeKey(policy, prefix)
+	now := m.now()
+	m.strikeMu.Lock()
+	defer m.strikeMu.Unlock()
+	sr, ok := m.strikes[key]
+	if !ok || len(sr.Strikes) == 0 {
+		return 0
+	}
+	if window <= 0 {
+		return len(sr.Strikes)
+	}
+	cutoff := now.Add(-window).Unix()
+	count := 0
+	for i := len(sr.Strikes) - 1; i >= 0; i-- {
+		if sr.Strikes[i] < cutoff {
+			break
+		}
+		count++
+	}
+	return count
+}
+
 // recordStrike evaluates a quota breach under strikePolicy. It is idempotent
 // inside sp.cooldown so repeated retries during the same 24h breach never
 // falsely advance the strike count.

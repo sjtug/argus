@@ -635,6 +635,37 @@ func (m *usageManager) check(prefix string, windows []quotaWindow) []violation {
 	return violations
 }
 
+// usageRatios returns the maximum utilization ratio (`used / limit`) across
+// windows together with per-window ratios keyed by window duration.
+func (m *usageManager) usageRatios(prefix string, windows []quotaWindow) (float64, map[time.Duration]float64) {
+	if len(windows) == 0 {
+		return 0, nil
+	}
+	s := m.shard(prefix)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.usage[prefix]
+	if state == nil {
+		return 0, nil
+	}
+	nowSec := m.currentSecond()
+	var maxRatio float64
+	ratios := make(map[time.Duration]float64, len(windows))
+	for _, window := range windows {
+		if window.limit == 0 {
+			continue
+		}
+		durationSeconds := int64(window.duration / time.Second)
+		used, _ := state.usageSince(nowSec - durationSeconds)
+		ratio := float64(used) / float64(window.limit)
+		ratios[window.duration] = ratio
+		if ratio > maxRatio {
+			maxRatio = ratio
+		}
+	}
+	return maxRatio, ratios
+}
+
 func (m *usageManager) run() {
 	defer close(m.done)
 	flushTicker := time.NewTicker(flushInterval)

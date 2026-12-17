@@ -68,6 +68,7 @@ type BandwidthQuota struct {
 	app           *App
 	policyName    string
 	manager       *usageManager
+	policyView    *quotaPolicyView
 	windows       []quotaWindow
 	strikePolicy  strikePolicy
 	whitelist     *ipSet
@@ -431,6 +432,16 @@ func (h *BandwidthQuota) Provision(context caddy.Context) error {
 		return err
 	}
 	h.manager = h.app.AcquireUsageManager(statePath, retention, rotation)
+	h.policyView = &quotaPolicyView{
+		policy:       h.policyName,
+		ipv4Prefix:   h.IPv4Prefix,
+		ipv6Prefix:   h.IPv6Prefix,
+		windows:      append([]quotaWindow(nil), h.windows...),
+		strikeWindow: h.strikePolicy.strikeWindow,
+		whitelist:    h.whitelist,
+		manager:      h.manager,
+	}
+	h.app.RegisterPolicyView(h.policyView)
 	h.metrics, err = registerMetrics(context.GetMetricsRegistry(), h.app, statePath, h.policyName)
 	if err != nil {
 		_ = h.Cleanup()
@@ -456,6 +467,10 @@ func (h *BandwidthQuota) Provision(context caddy.Context) error {
 // Cleanup releases the shared usage manager, whitelist watcher, and logger.
 func (h *BandwidthQuota) Cleanup() error {
 	var firstErr error
+	if h.policyView != nil && h.app != nil {
+		h.app.UnregisterPolicyView(h.policyView)
+		h.policyView = nil
+	}
 	if h.manager != nil && h.app != nil {
 		h.app.ReleaseUsageManager(h.registryPath, h.manager)
 		h.manager = nil

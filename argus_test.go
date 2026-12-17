@@ -37,7 +37,7 @@ func TestArgusUnmarshalCaddyfile(t *testing.T) {
 	d := caddyfile.NewTestDispenser(`
 argus {
 	rule_file /etc/caddy/argus/crawler-policy.json
-	rule_file /etc/caddy/argus/extra.yaml
+	rule_file /etc/caddy/argus/extra.json
 	ip_blacklist_file /etc/caddy/argus/blacklist/crawler-ip-blacklist.txt
 	ip_whitelist_file /etc/caddy/argus/blacklist/bandwidth-quota-whitelist.txt
 	whitelist_ip private_ranges 203.0.113.10
@@ -46,6 +46,7 @@ argus {
 		db_path /etc/caddy/ban-dream/report.mmdb
 		database_type BanDream
 		field reasons_str
+		expiry_field expires_at
 		delimiter :
 		mode monitor
 		match_prefix mirrorz.pcdn mirrorz.scanner
@@ -80,7 +81,7 @@ argus {
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.RuleFiles) != 2 || len(m.MMDBs) != 2 || m.MMDBs[0].Name != "bandream" || m.MMDBs[0].Mode != "monitor" || len(m.MMDBs[0].MatchPrefixes) != 2 {
+	if len(m.RuleFiles) != 2 || len(m.MMDBs) != 2 || m.MMDBs[0].Name != "bandream" || m.MMDBs[0].Mode != "monitor" || m.MMDBs[0].ExpiryField != "expires_at" || len(m.MMDBs[0].MatchPrefixes) != 2 {
 		t.Fatalf("unexpected Argus config: %#v", m)
 	}
 	if m.MMDBs[1].Name != "country" || m.MMDBs[1].Field != "country.iso_code" || !m.MMDBs[1].Invert || m.MMDBs[1].VarPrefix != "geo" {
@@ -178,12 +179,12 @@ func TestArgusZeroResponseWriterWrappingAndDecisionOnlyLogging(t *testing.T) {
 	}
 }
 
-func TestArgusIPListsPrecedenceXFFNonBypassAndYAMLHotReload(t *testing.T) {
+func TestArgusIPListsPrecedenceXFFNonBypassAndJSONHotReload(t *testing.T) {
 	dir := t.TempDir()
 	blPath := filepath.Join(dir, "ip-bl.txt")
 	wlPath := filepath.Join(dir, "ip-wl.txt")
 	dnsPath := filepath.Join(dir, "dns-bl.txt")
-	rulePath := filepath.Join(dir, "rules.yaml")
+	rulePath := filepath.Join(dir, "rules.json")
 
 	if err := os.WriteFile(blPath, []byte("# comment\n203.0.113.0/24\n2001:db8:bad::/48\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -194,19 +195,25 @@ func TestArgusIPListsPrecedenceXFFNonBypassAndYAMLHotReload(t *testing.T) {
 	if err := os.WriteFile(dnsPath, []byte("evil.example.org\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(rulePath, []byte(`rules:
-  - id: monitor-iso-curl
-    mode: monitor
-    path_prefix: /ubuntu-releases/
-    targets: [USER_AGENT]
-    pattern: "^curl/"
-    priority: 100
-  - id: block-custom-hdr
-    mode: block
-    targets: ["HEADER:X-Abuse"]
-    contains: "yes"
-    priority: 200
-`), 0o644); err != nil {
+	if err := os.WriteFile(rulePath, []byte(`{
+  "rules": [
+    {
+      "id": "monitor-iso-curl",
+      "mode": "monitor",
+      "path_prefix": "/ubuntu-releases/",
+      "targets": ["USER_AGENT"],
+      "pattern": "^curl/",
+      "priority": 100
+    },
+    {
+      "id": "block-custom-hdr",
+      "mode": "block",
+      "targets": ["HEADER:X-Abuse"],
+      "contains": "yes",
+      "priority": 200
+    }
+  ]
+}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -255,7 +262,7 @@ func TestArgusIPListsPrecedenceXFFNonBypassAndYAMLHotReload(t *testing.T) {
 	if code := call("198.51.100.5:1111", "EVIL.EXAMPLE.ORG.:8443", "/", "", nil); code != http.StatusForbidden {
 		t.Fatalf("DNS blacklisted host got %d want 403", code)
 	}
-	// YAML monitor rule allows request; YAML header block rule blocks.
+	// JSON monitor rule allows request; JSON header block rule blocks.
 	if code := call("198.51.100.5:1111", "mirror.test", "/ubuntu-releases/24.04/a.iso", "curl/8.5.0", nil); code != http.StatusOK {
 		t.Fatalf("monitor rule got %d want 200", code)
 	}

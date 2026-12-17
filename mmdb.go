@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/oschwald/maxminddb-golang"
 	"go.uber.org/zap"
@@ -34,6 +35,10 @@ type MMDBConfig struct {
 	// (e.g. "reasons_str", "country.iso_code", "autonomous_system_number").
 	// When empty, any non-empty MMDB record is treated as a match.
 	Field string `json:"field,omitempty"`
+	// ExpiryField is an optional dot-separated path to a Unix timestamp (seconds)
+	// or RFC3339 string. Missing or <= 0 means permanent; > 0 and <= now treats
+	// the record as expired (not present) before match/invert evaluation.
+	ExpiryField string `json:"expiry_field,omitempty"`
 	// Delimiter optionally splits extracted string values (e.g. ":" for colon-delimited tags).
 	Delimiter string `json:"delimiter,omitempty"`
 	// Mode is "monitor" (default: shadow-log + set Caddy vars) or "enforce" (block).
@@ -98,9 +103,18 @@ type mmdbMatch struct {
 	ShouldEnforce bool
 }
 
-// evaluate applies field extraction, ignore/match filters, inversion, and mode
-// policy to a decoded MMDB record (which may be nil when the IP is absent).
+// evaluate applies expiry check, field extraction, ignore/match filters,
+// inversion, and mode policy to a decoded MMDB record using time.Now().
 func (c *MMDBConfig) evaluate(record any) mmdbMatch {
+	return c.evaluateAt(record, time.Now())
+}
+
+// evaluateAt evaluates record at the supplied timestamp, ignoring expired entries
+// when ExpiryField is configured.
+func (c *MMDBConfig) evaluateAt(record any, now time.Time) mmdbMatch {
+	if c.ExpiryField != "" && isRecordExpired(record, c.ExpiryField, now) {
+		record = nil
+	}
 	values := extractMMDBValues(record, c.Field, c.Delimiter)
 	filtered := make([]string, 0, len(values))
 	for _, v := range values {
@@ -271,6 +285,88 @@ func isEmptyRecord(record any) bool {
 		return strings.TrimSpace(v) == ""
 	default:
 		return false
+	}
+}
+
+// isRecordExpired extracts expiryField from record and returns true iff it
+// represents a positive timestamp <= now. Missing or <= 0 values are permanent.
+func isRecordExpired(record any, expiryField string, now time.Time) bool {
+	if isEmptyRecord(record) || strings.TrimSpace(expiryField) == "" {
+		return false
+	}
+	raw, ok := lookupRawField(record, strings.Split(strings.TrimSpace(expiryField), "."))
+	if !ok || raw == nil {
+		return false
+	}
+	expiresAt, ok := parseExpiryTimestamp(raw)
+	if !ok || expiresAt <= 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return expiresAt <= now.Unix()
+}
+
+func lookupRawField(cur any, path []string) (any, bool) {
+	if cur == nil {
+		return nil, false
+	}
+	if len(path) == 0 {
+		return cur, true
+	}
+	switch node := cur.(type) {
+	case map[string]any:
+		next, ok := node[path[0]]
+		if !ok {
+			return nil, false
+		}
+		return lookupRawField(next, path[1:])
+	default:
+		return nil, false
+	}
+}
+
+func parseExpiryTimestamp(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case int:
+		return int64(v), true
+	case int32:
+		return int64(v), true
+	case int64:
+		return v, true
+	case uint:
+		return int64(v), true
+	case uint16:
+		return int64(v), true
+	case uint32:
+		return int64(v), true
+	case uint64:
+		if v > uint64(1<<63-1) {
+			return 1<<63 - 1, true
+		}
+		return int64(v), true
+	case float32:
+		return int64(v), true
+	case float64:
+		return int64(v), true
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, false
+		}
+		if ts, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return ts, true
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.Unix(), true
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t.Unix(), true
+		}
+		return 0, false
+	default:
+		return 0, false
 	}
 }
 

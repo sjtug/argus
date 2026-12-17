@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -167,6 +168,46 @@ func (dl *decisionLogger) Close() error {
 	err := dl.app.ReleaseLogWriter(dl.sink)
 	dl.sink = nil
 	return err
+}
+
+// logAdminAudit emits Admin API ban/unban lifecycle events to the first active
+// decision log writer owned by App (or App.logger as fallback) so downstream
+// log collectors (e.g. Vector -> ClickHouse) observe manual bans and revocations.
+func (a *App) logAdminAudit(r *http.Request, ev securityEvent) {
+	if a == nil {
+		return
+	}
+	var sink *logWriter
+	a.mu.Lock()
+	if len(a.logWriters) > 0 {
+		paths := make([]string, 0, len(a.logWriters))
+		for p := range a.logWriters {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		sink = a.logWriters[paths[0]].val
+	}
+	fallback := a.logger
+	a.mu.Unlock()
+
+	if sink != nil {
+		encCfg := zap.NewProductionEncoderConfig()
+		encCfg.TimeKey = "ts"
+		encCfg.EncodeTime = zapcore.EpochTimeEncoder
+		encCfg.LevelKey = "level"
+		encCfg.EncodeLevel = zapcore.LowercaseLevelEncoder
+		encCfg.MessageKey = "msg"
+		dl := &decisionLogger{
+			logger: zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(encCfg), zapcore.AddSync(sink), zapcore.InfoLevel)),
+			redact: true,
+		}
+		dl.Log(r, ev)
+		return
+	}
+	if fallback != nil {
+		dl := &decisionLogger{logger: fallback, redact: true}
+		dl.Log(r, ev)
+	}
 }
 
 // securityEvent holds canonical fields aligned with mirror_logs.caddy_security_events.

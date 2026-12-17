@@ -4,7 +4,7 @@ A lean, high-throughput Caddy v2 request gatekeeper, general MMDB lookup engine,
 
 Argus unites four focused Caddy modules onto a single shared Caddy App (`argus`):
 
-1. **`http.handlers.argus`** — request-only security middleware with hot-reloadable IP/CIDR blacklists & whitelists, DNS/Host blacklist, JSON/YAML request-metadata rules, general hot-reloadable MaxMind DB lookups (`mmdb <name> { ... }`), and shared dynamic global bans. **Zero `http.ResponseWriter` wrapping** on allowed requests (preserving Linux `sendfile(2)` zero-copy) and **decision-only JSON logging** (no per-request allow chatter).
+1. **`http.handlers.argus`** — request-only security middleware with hot-reloadable IP/CIDR blacklists & whitelists, DNS/Host blacklist, JSON v1/v2 request & cross-signal rules, general hot-reloadable MaxMind DB lookups (`mmdb <name> { ... }` with optional `expiry_field`), and shared dynamic global bans. **Zero `http.ResponseWriter` wrapping** on allowed requests (preserving Linux `sendfile(2)` zero-copy) and **decision-only JSON logging** (no per-request allow chatter).
 2. **`http.handlers.bandwidth_quota`** — persistent bbolt rolling download-byte quotas with async history loading, periodic compaction/rotation, hot-reloadable `whitelist_file`, multi-policy scoping (`policy <name>`), and **strike-ladder repeat-offender auto-banning** (`strike_ban`).
 3. **`argus` (Shared Caddy App)** — deduplicates `fsnotify` watchers (parent-directory watching handles both in-place edits and atomic renames), MMDB readers, and dynamic global bans across handlers.
 4. **`admin.api.argus` (`/argus/bans`)** — inspect (`GET`), add (`POST`), or lift (`DELETE`) dynamic bans via Caddy's local admin API without restarting Caddy.
@@ -99,6 +99,14 @@ https://example.com {
 - Both handlers use the direct TCP peer by default. Behind a proxy, configure Caddy's `trusted_proxies` first, then enable `trust_caddy_client_ip` in **each** handler that should use Caddy's verified `client_ip`. Missing or invalid values fall back to the peer. Neither handler reads `X-Forwarded-For` directly.
 - Both switches default to `false`. Use a bare directive or an explicit `true`/`false` in the Caddyfile, or a boolean with the same name in JSON.
 - Routes sharing a `state_path` use one quota database. Identical ordered `rule_file` lists share compiled rules and watchers. Routes sharing a `log_path` use one writer and roller; the first opener sets rotation until the file is released. Keep rotation settings consistent. Severity and query redaction remain per route.
+
+## JSON v2 Rules & Multi-Node MMDB Signals
+
+- Rule files accept legacy v1 JSON arrays (`[...]`) or structured v2 JSON objects (`{"version": 2, "defaults": {...}, "rules": [...]}`).
+- V2 rules support compound `all` / `any` / `not` predicates over HTTP fields (`path`, `uri`, `query`, `method`, `host`, `user_agent`, `referer`, `header.<name>`, `headers`, `client_ip`, `var.<name>`), MMDB matches (`mmdb.<name>`, `mmdb.<name>.matched`), and live `bandwidth_quota` policy signals (`quota.strikes.<policy>`, `quota.ratio.<policy>`, `quota.ratio.<policy>.<window>`).
+- Actions include `block`, `allow` (short-circuit), `monitor`, `score`, and `set_var` (`set_vars` plus monotonic `max_vars` for driving stepped downstream challenges such as `cerberus_difficulty`).
+- `mmdb` blocks accept optional `expiry_field <dot.path>` (Unix seconds or RFC3339; `0` or absent = permanent) so fleet-synced ban MMDBs expire entries on the exact second even between rebuilds.
+- Admin API `POST` / `DELETE /argus/bans` emit structured `ban` / `unban` JSON audit events to the shared decision log sink for fleet ClickHouse reconciliation.
 
 ## Prometheus Metrics
 

@@ -263,6 +263,14 @@ func parseMMDBCaddyfile(d *caddyfile.Dispenser) (MMDBConfig, error) {
 			if d.NextArg() {
 				return mc, d.ArgErr()
 			}
+		case "expiry_field":
+			if !d.NextArg() {
+				return mc, d.ArgErr()
+			}
+			mc.ExpiryField = d.Val()
+			if d.NextArg() {
+				return mc, d.ArgErr()
+			}
 		case "delimiter":
 			if !d.NextArg() {
 				return mc, d.ArgErr()
@@ -551,6 +559,9 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		return next.ServeHTTP(w, r)
 	}
 
+	now := m.now()
+	var mmdbValues map[string][]string
+
 	if !whitelisted && addrErr == nil {
 		// 1. Static IP/CIDR blacklist.
 		if m.ipBlacklist.Contains(addr) {
@@ -568,7 +579,7 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 
 		// 2. Shared dynamic global strike bans (issued by bandwidth_quota or Admin API).
 		if m.enforceGlobalBans && m.app != nil {
-			if ban, ok := m.app.CheckGlobalBan(addr, m.now()); ok {
+			if ban, ok := m.app.CheckGlobalBan(addr, now); ok {
 				return m.reject(w, r, http.StatusForbidden, "Forbidden\n", securityEvent{
 					Level:     zapcore.WarnLevel,
 					Msg:       "request blocked by dynamic repeat-offender ban",
@@ -599,10 +610,14 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 				)
 				continue
 			}
-			eval := entry.cfg.evaluate(rec)
+			eval := entry.cfg.evaluateAt(rec, now)
 			if !eval.Matched {
 				continue
 			}
+			if mmdbValues == nil {
+				mmdbValues = make(map[string][]string, len(m.mmdbHandlers))
+			}
+			mmdbValues[entry.cfg.Name] = eval.Values
 			varPrefix := entry.cfg.VarPrefix
 			caddyhttp.SetVar(r.Context(), varPrefix+"_matched", true)
 			caddyhttp.SetVar(r.Context(), varPrefix+"_values", eval.ValuesStr)
@@ -659,10 +674,27 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		}
 	}
 
-	// 5. Request-metadata rule evaluation.
+	// 5. Request-metadata and cross-signal rule evaluation.
 	if m.rules != nil {
-		eval := m.rules.Evaluate(r, m.AnomalyThreshold)
+		evalCtx := &ruleEvalContext{
+			req:        r,
+			addr:       addr,
+			hasAddr:    addrErr == nil,
+			now:        now,
+			mmdbValues: mmdbValues,
+			app:        m.app,
+		}
+		eval := m.rules.EvaluateContext(evalCtx, m.AnomalyThreshold)
 		for _, mon := range eval.Monitored {
+			reason := "rule_monitor"
+			switch mon.mode {
+			case ruleActionSetVar:
+				reason = "rule_set_var"
+			case ruleActionAllow:
+				reason = "rule_allow"
+			case ruleModeScore:
+				reason = "rule_score"
+			}
 			m.metrics.inc("argus", "monitor", mon.raw.ID)
 			m.decisions.Log(r, securityEvent{
 				Level:     zapcore.InfoLevel,
@@ -670,7 +702,7 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 				Component: "argus",
 				Action:    "monitor",
 				RuleID:    mon.raw.ID,
-				Reason:    "rule_monitor",
+				Reason:    reason,
 				ClientIP:  clientIP,
 				Score:     mon.raw.Score,
 			})
