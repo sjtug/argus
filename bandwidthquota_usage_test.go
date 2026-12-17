@@ -310,7 +310,7 @@ func TestRotationSchedulePersistsAcrossRestarts(t *testing.T) {
 
 func freezeClock(manager *usageManager, now time.Time) {
 	manager.mu.Lock()
-	manager.lastNow = now.Unix()
+	manager.lastNow.Store(now.Unix())
 	manager.now = func() time.Time { return now }
 	manager.mu.Unlock()
 }

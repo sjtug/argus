@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -28,9 +30,6 @@ const (
 	// history is loaded in the background, so flushes are never blocked behind
 	// one multi-minute read transaction.
 	loadChunkSize = 65536
-	// mergeChunkSize bounds how many loaded prefixes are merged into the live
-	// state per lock acquisition.
-	mergeChunkSize = 4096
 	// deleteBatchSize bounds the number of expired keys removed per write
 	// transaction.
 	deleteBatchSize = 10000
@@ -184,21 +183,44 @@ func saturatingAdd(left, right uint64) uint64 {
 	return left + right
 }
 
-// usageManager owns the in-memory quota state for one state_path and its
-// persistence. The in-memory state is authoritative: dirty entries carry the
-// full bucket total, so the database converges to memory on every flush, and
-// rotation rewrites the database from memory.
-type usageManager struct {
+// Keep keys structured in memory: streaming writes to an existing bucket
+// need no allocation. Only the persistence boundary uses the v1 wire key.
+type bucketKey struct {
+	prefix string
+	second int64
+}
+
+func (k bucketKey) encode() []byte { return encodeKey(k.prefix, k.second) }
+
+// A usage key and all its per-second dirty/deleted keys live on one shard.
+// Request accounting never takes a manager-wide lock.
+type usageShard struct {
 	mu        sync.Mutex
 	usage     map[string]*prefixUsage
-	dirty     map[string]uint64
-	deletions map[string]struct{}
-	strikes   map[string]strikeRecord
-	bans      map[string]banRecord
-	retention time.Duration
-	lastNow   int64
-	now       func() time.Time
+	dirty     map[bucketKey]uint64
+	deletions map[bucketKey]struct{}
+	_         [32]byte // separate neighboring mutexes on 64-bit platforms
+}
 
+// usageManager owns one state_path. Memory is authoritative: dirty values are
+// full bucket totals, not deltas. flushMu serializes flushes with rotation.
+// Take at most one shard lock at a time, never across I/O. mu protects config
+// and scheduling only. strikeMu orders strike/ban changes through their bbolt
+// writes and the final rotation swap. dbMu is innermost after startup.
+type usageManager struct {
+	shards        [32]usageShard
+	seed          maphash.Seed
+	flushMu       sync.Mutex
+	strikeMu      sync.Mutex
+	strikeVersion uint64
+	strikes       map[string]strikeRecord
+	bans          map[string]banRecord
+	banSnap       atomic.Pointer[map[string]banRecord]
+	lastNow       atomic.Int64
+	now           func() time.Time
+
+	mu           sync.Mutex
+	retention    time.Duration
 	rotation     rotationPolicy
 	nextRotation time.Time
 
@@ -210,7 +232,7 @@ type usageManager struct {
 	lastRotated atomic.Int64
 
 	logger               *zap.Logger
-	lastPersistenceError time.Time
+	lastPersistenceError atomic.Int64
 	stop                 chan struct{}
 	done                 chan struct{}
 	loadDone             chan struct{}
@@ -239,13 +261,10 @@ func buildUsageManager(path string, retention time.Duration, rotation rotationPo
 	}
 	now := time.Now()
 	manager := &usageManager{
-		usage:     make(map[string]*prefixUsage),
-		dirty:     make(map[string]uint64),
-		deletions: make(map[string]struct{}),
+		seed:      maphash.MakeSeed(),
 		strikes:   make(map[string]strikeRecord),
 		bans:      make(map[string]banRecord),
 		retention: retention,
-		lastNow:   now.Unix(),
 		now:       time.Now,
 		rotation:  rotation,
 		path:      path,
@@ -253,6 +272,13 @@ func buildUsageManager(path string, retention time.Duration, rotation rotationPo
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 		loadDone:  make(chan struct{}),
+	}
+	manager.lastNow.Store(now.Unix())
+	for i := range manager.shards {
+		s := &manager.shards[i]
+		s.usage = make(map[string]*prefixUsage)
+		s.dirty = make(map[bucketKey]uint64)
+		s.deletions = make(map[bucketKey]struct{})
 	}
 	manager.scheduleRotationLocked(now, time.Time{})
 	return manager
@@ -412,7 +438,7 @@ func (m *usageManager) loadHistory() {
 
 func (m *usageManager) scanHistory() (*historyScan, error) {
 	m.mu.Lock()
-	now := m.currentSecondLocked()
+	now := m.currentSecond()
 	cutoff := now - int64(m.retention/time.Second)
 	m.mu.Unlock()
 
@@ -504,40 +530,27 @@ func (m *usageManager) scanHistory() (*historyScan, error) {
 }
 
 func (m *usageManager) mergeHistory(scan *historyScan) {
-	prefixes := make([]string, 0, len(scan.usage))
-	for prefix := range scan.usage {
-		prefixes = append(prefixes, prefix)
-	}
-	for start := 0; start < len(prefixes); start += mergeChunkSize {
-		end := min(start+mergeChunkSize, len(prefixes))
-		m.mu.Lock()
-		for _, prefix := range prefixes[start:end] {
-			loaded := scan.usage[prefix]
-			if live := m.usage[prefix]; live != nil {
-				for _, bucket := range live.buckets {
-					total := loaded.add(bucket.second, bucket.bytes)
-					m.dirty[string(encodeKey(prefix, bucket.second))] = total
-				}
+	for prefix, loaded := range scan.usage {
+		s := m.shard(prefix)
+		s.mu.Lock()
+		if live := s.usage[prefix]; live != nil {
+			for _, bucket := range live.buckets {
+				total := loaded.add(bucket.second, bucket.bytes)
+				s.markDirty(prefix, bucket.second, total)
 			}
-			m.usage[prefix] = loaded
 		}
-		m.mu.Unlock()
+		s.usage[prefix] = loaded
+		s.mu.Unlock()
 	}
-	if len(scan.clamped) == 0 {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	for _, clamped := range scan.clamped {
-		state := m.usage[clamped.prefix]
-		if state == nil {
-			continue
+		s := m.shard(clamped.prefix)
+		s.mu.Lock()
+		if state := s.usage[clamped.prefix]; state != nil {
+			if total, ok := state.bucketTotal(clamped.second); ok {
+				s.markDirty(clamped.prefix, clamped.second, total)
+			}
 		}
-		if total, ok := state.bucketTotal(clamped.second); ok {
-			key := string(encodeKey(clamped.prefix, clamped.second))
-			m.dirty[key] = total
-			delete(m.deletions, key)
-		}
+		s.mu.Unlock()
 	}
 }
 
@@ -563,42 +576,56 @@ func (m *usageManager) deleteKeys(keys [][]byte) error {
 	return nil
 }
 
-func (m *usageManager) currentSecondLocked() int64 {
+// Clamp wall-clock regressions across shards, writing only once per second.
+func (m *usageManager) currentSecond() int64 {
 	now := m.now().Unix()
-	if now < m.lastNow {
-		return m.lastNow
+	for {
+		last := m.lastNow.Load()
+		if now <= last {
+			return last
+		}
+		if m.lastNow.CompareAndSwap(last, now) {
+			return now
+		}
 	}
-	m.lastNow = now
-	return now
+}
+
+func (m *usageManager) shard(prefix string) *usageShard {
+	return &m.shards[maphash.String(m.seed, prefix)%uint64(len(m.shards))]
+}
+
+func (s *usageShard) markDirty(prefix string, second int64, total uint64) {
+	key := bucketKey{prefix, second}
+	s.dirty[key] = total
+	delete(s.deletions, key)
 }
 
 func (m *usageManager) record(prefix string, amount uint64) {
 	if amount == 0 {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	second := m.currentSecondLocked()
-	state := m.usage[prefix]
+	s := m.shard(prefix)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	second := m.currentSecond()
+	state := s.usage[prefix]
 	if state == nil {
 		state = new(prefixUsage)
-		m.usage[prefix] = state
+		s.usage[prefix] = state
 	}
-	bucketTotal := state.add(second, amount)
-	key := string(encodeKey(prefix, second))
-	m.dirty[key] = bucketTotal
-	delete(m.deletions, key)
+	s.markDirty(prefix, second, state.add(second, amount))
 }
 
 func (m *usageManager) check(prefix string, windows []quotaWindow) []violation {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := m.currentSecondLocked()
-	state := m.usage[prefix]
+	s := m.shard(prefix)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := m.currentSecond()
+	state := s.usage[prefix]
 	if state == nil {
 		return nil
 	}
-	violations := make([]violation, 0, len(windows))
+	var violations []violation
 	for _, window := range windows {
 		used, retry, exceeded := state.retryAfter(now, window)
 		if exceeded {
@@ -635,35 +662,44 @@ func (m *usageManager) run() {
 }
 
 func (m *usageManager) flush() {
-	m.mu.Lock()
-	dirty := make(map[string]uint64, len(m.dirty))
-	for key, value := range m.dirty {
-		dirty[key] = value
-	}
-	deletions := make(map[string]struct{}, len(m.deletions))
-	for key := range m.deletions {
-		deletions[key] = struct{}{}
-	}
-	m.mu.Unlock()
-	if len(dirty) == 0 && len(deletions) == 0 {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	if !m.persistent.Load() {
 		return
 	}
-
+	type batch struct {
+		shard     *usageShard
+		dirty     map[bucketKey]uint64
+		deletions map[bucketKey]struct{}
+	}
+	var batches []batch
+	for i := range m.shards {
+		s := &m.shards[i]
+		s.mu.Lock()
+		if len(s.dirty)+len(s.deletions) > 0 {
+			batches = append(batches, batch{s, maps.Clone(s.dirty), maps.Clone(s.deletions)})
+		}
+		s.mu.Unlock()
+	}
+	if len(batches) == 0 {
+		return
+	}
 	err := m.updateDB(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(usageBucketName)
 		if bucket == nil {
 			return errors.New("usage bucket is missing")
 		}
-		for key := range deletions {
-			if err := bucket.Delete([]byte(key)); err != nil {
-				return err
+		for _, b := range batches {
+			for key := range b.deletions {
+				if err := bucket.Delete(key.encode()); err != nil {
+					return err
+				}
 			}
-		}
-		for key, value := range dirty {
-			encoded := make([]byte, 8)
-			binary.BigEndian.PutUint64(encoded, value)
-			if err := bucket.Put([]byte(key), encoded); err != nil {
-				return err
+			for key, value := range b.dirty {
+				encoded := binary.BigEndian.AppendUint64(nil, value)
+				if err := bucket.Put(key.encode(), encoded); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -674,50 +710,58 @@ func (m *usageManager) flush() {
 		}
 		return
 	}
-
-	m.mu.Lock()
-	for key, value := range dirty {
-		if current, exists := m.dirty[key]; exists && current == value {
-			delete(m.dirty, key)
+	// Only acknowledge totals that haven't changed while bbolt was writing.
+	for _, b := range batches {
+		s := b.shard
+		s.mu.Lock()
+		for key, value := range b.dirty {
+			if s.dirty[key] == value {
+				delete(s.dirty, key)
+			}
 		}
-	}
-	for key := range deletions {
-		if _, stillDeleted := m.deletions[key]; stillDeleted {
-			delete(m.deletions, key)
+		for key := range b.deletions {
+			delete(s.deletions, key)
 		}
+		s.mu.Unlock()
 	}
-	m.mu.Unlock()
 }
 
 func (m *usageManager) logPersistenceError(err error) {
-	now := time.Now()
-	if now.Sub(m.lastPersistenceError) < time.Minute {
+	now := time.Now().Unix()
+	last := m.lastPersistenceError.Load()
+	if now-last < 60 || !m.lastPersistenceError.CompareAndSwap(last, now) {
 		return
 	}
-	m.lastPersistenceError = now
 	m.logger.Error("failed to persist bandwidth quota state", zap.Error(err))
 }
 
 func (m *usageManager) prune() {
 	m.mu.Lock()
 	nowTime := m.now()
-	now := m.currentSecondLocked()
-	cutoff := now - int64(m.retention/time.Second)
-	for prefix, state := range m.usage {
-		for _, second := range state.prune(cutoff) {
-			key := string(encodeKey(prefix, second))
-			delete(m.dirty, key)
-			m.deletions[key] = struct{}{}
-		}
-		if len(state.buckets) == 0 {
-			delete(m.usage, prefix)
-		}
-	}
-	expiredBans := m.pruneExpiredBansLocked(nowTime)
+	cutoff := m.currentSecond() - int64(m.retention/time.Second)
 	m.mu.Unlock()
-	for _, key := range expiredBans {
-		m.deleteBanKey(key)
+	for i := range m.shards {
+		s := &m.shards[i]
+		s.mu.Lock()
+		for prefix, state := range s.usage {
+			for _, second := range state.prune(cutoff) {
+				key := bucketKey{prefix, second}
+				delete(s.dirty, key)
+				s.deletions[key] = struct{}{}
+			}
+			if len(state.buckets) == 0 {
+				delete(s.usage, prefix)
+			}
+		}
+		s.mu.Unlock()
 	}
+	m.pruneExpiredBans(nowTime)
+}
+
+// Destruct is called once when the last App releases the pooled database.
+func (m *usageManager) Destruct() error {
+	m.close()
+	return nil
 }
 
 func (m *usageManager) close() {
@@ -734,6 +778,7 @@ func (m *usageManager) close() {
 		}
 		m.db = nil
 	}
+	m.persistent.Store(false)
 }
 
 // usageStatus is a point-in-time view of persistence health for metrics.
@@ -769,59 +814,4 @@ func decodeKey(key []byte) (string, int64, error) {
 	prefix := string(key[:len(key)-9])
 	second := int64(binary.BigEndian.Uint64(key[len(key)-8:]))
 	return prefix, second, nil
-}
-
-var managerRegistry = struct {
-	sync.Mutex
-	managers map[string]*managerReference
-}{managers: make(map[string]*managerReference)}
-
-type managerReference struct {
-	manager *usageManager
-	refs    int
-}
-
-func acquireManager(path string, retention time.Duration, rotation rotationPolicy, logger *zap.Logger) *usageManager {
-	managerRegistry.Lock()
-	defer managerRegistry.Unlock()
-	if reference := managerRegistry.managers[path]; reference != nil {
-		reference.refs++
-		reference.manager.mu.Lock()
-		if retention > reference.manager.retention {
-			reference.manager.retention = retention
-		}
-		reference.manager.mu.Unlock()
-		reference.manager.setRotation(rotation)
-		return reference.manager
-	}
-	manager := newUsageManager(path, retention, rotation, logger)
-	managerRegistry.managers[path] = &managerReference{manager: manager, refs: 1}
-	return manager
-}
-
-func releaseManager(path string, manager *usageManager) {
-	managerRegistry.Lock()
-	defer managerRegistry.Unlock()
-	reference := managerRegistry.managers[path]
-	if reference == nil || reference.manager != manager {
-		return
-	}
-	reference.refs--
-	if reference.refs == 0 {
-		manager.close()
-		delete(managerRegistry.managers, path)
-	}
-}
-
-// lookupManagerStatus reports the status of the manager currently serving a
-// state path; metrics resolve the manager at scrape time so they survive
-// config reloads.
-func lookupManagerStatus(path string) (usageStatus, bool) {
-	managerRegistry.Lock()
-	reference := managerRegistry.managers[path]
-	managerRegistry.Unlock()
-	if reference == nil {
-		return usageStatus{}, false
-	}
-	return reference.manager.status(), true
 }

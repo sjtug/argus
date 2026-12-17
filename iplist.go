@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/fsnotify/fsnotify"
 	"github.com/phemmer/go-iptrie"
 	"go.uber.org/zap"
@@ -129,14 +131,16 @@ func buildIPTrie(entries []string, strict bool, logger *zap.Logger) (*iptrie.Tri
 // ipSet holds an atomically swapped IP/CIDR prefix trie backed by optional
 // inline entries and an optional hot-reloaded file.
 type ipSet struct {
-	name   string
-	path   string
-	inline []string
-	strict bool
-	logger *zap.Logger
+	name       string
+	metricName string
+	path       string
+	inline     []string
+	strict     bool
+	logger     *zap.Logger
 
-	trie  atomic.Pointer[iptrie.Trie]
-	count atomic.Int64
+	reloadErrors atomic.Uint64
+	trie         atomic.Pointer[iptrie.Trie]
+	count        atomic.Int64
 
 	watcher *fileWatcher
 }
@@ -158,6 +162,7 @@ func newIPSet(name, path string, inline []string, strict bool, logger *zap.Logge
 	if path != "" {
 		w, err := newFileWatcher(path, logger, func() {
 			if err := s.reload(); err != nil {
+				s.reloadErrors.Add(1)
 				s.logger.Warn("IP list hot-reload failed; keeping previous snapshot",
 					zap.String("list", s.name),
 					zap.String("path", s.path),
@@ -243,11 +248,12 @@ func normalizeHost(host string) string {
 
 // dnsSet holds an atomically swapped hot-reloaded Host blacklist set.
 type dnsSet struct {
-	path    string
-	logger  *zap.Logger
-	hosts   atomic.Pointer[map[string]struct{}]
-	count   atomic.Int64
-	watcher *fileWatcher
+	path         string
+	logger       *zap.Logger
+	reloadErrors atomic.Uint64
+	hosts        atomic.Pointer[map[string]struct{}]
+	count        atomic.Int64
+	watcher      *fileWatcher
 }
 
 func newDNSSet(path string, logger *zap.Logger) (*dnsSet, error) {
@@ -261,6 +267,7 @@ func newDNSSet(path string, logger *zap.Logger) (*dnsSet, error) {
 	if path != "" {
 		w, err := newFileWatcher(path, logger, func() {
 			if err := d.reload(); err != nil {
+				d.reloadErrors.Add(1)
 				d.logger.Warn("DNS blacklist hot-reload failed; keeping previous snapshot",
 					zap.String("path", d.path),
 					zap.Error(err),
@@ -397,7 +404,7 @@ func newFileWatcher(targetPath string, logger *zap.Logger, onChange func()) (*fi
 				if filepath.Base(ev.Name) != base {
 					continue
 				}
-				if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Chmod) == 0 {
+				if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Remove|fsnotify.Chmod) == 0 {
 					continue
 				}
 				if timer == nil {
@@ -433,6 +440,18 @@ func (fw *fileWatcher) Close() {
 		_ = fw.watcher.Close()
 		<-fw.done
 	})
+}
+
+// Only Caddy resolves trusted proxies. Never interpret forwarding headers here.
+func clientAddress(r *http.Request, trustCaddy bool) (netip.Addr, error) {
+	if trustCaddy {
+		if ip, ok := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string); ok {
+			if addr, err := netip.ParseAddr(ip); err == nil {
+				return addr.Unmap(), nil
+			}
+		}
+	}
+	return remoteAddress(r.RemoteAddr)
 }
 
 // remoteAddress extracts the direct peer IP address from r.RemoteAddr.

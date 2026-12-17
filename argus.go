@@ -13,7 +13,6 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -35,13 +34,15 @@ type Argus struct {
 	DNSBlacklistFile string       `json:"dns_blacklist_file,omitempty"`
 	MMDBs            []MMDBConfig `json:"mmdbs,omitempty"`
 
-	AnomalyThreshold    int           `json:"anomaly_threshold,omitempty"`
-	UseDynamicBans      *bool         `json:"use_dynamic_bans,omitempty"`
-	LogPath             string        `json:"log_path,omitempty"`
-	LogSeverity         string        `json:"log_severity,omitempty"`
-	LogJSON             bool          `json:"log_json,omitempty"`
-	LogRoll             LogRollConfig `json:"log_roll,omitempty"`
-	RedactSensitiveData bool          `json:"redact_sensitive_data,omitempty"`
+	EnforceRulesForWhitelist bool          `json:"enforce_rules_for_whitelist,omitempty"`
+	TrustCaddyClientIP       bool          `json:"trust_caddy_client_ip,omitempty"`
+	AnomalyThreshold         int           `json:"anomaly_threshold,omitempty"`
+	UseDynamicBans           *bool         `json:"use_dynamic_bans,omitempty"`
+	LogPath                  string        `json:"log_path,omitempty"`
+	LogSeverity              string        `json:"log_severity,omitempty"`
+	LogJSON                  bool          `json:"log_json,omitempty"`
+	LogRoll                  LogRollConfig `json:"log_roll,omitempty"`
+	RedactSensitiveData      bool          `json:"redact_sensitive_data,omitempty"`
 
 	app               *App
 	logger            *zap.Logger
@@ -55,6 +56,7 @@ type Argus struct {
 	dnsBlacklistKey   string
 	mmdbHandlers      []activeMMDB
 	rules             *ruleSet
+	rulesKey          string
 	enforceGlobalBans bool
 	now               func() time.Time
 }
@@ -105,6 +107,14 @@ func (m *Argus) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			m.RuleFiles = append(m.RuleFiles, d.Val())
 			if d.NextArg() {
 				return d.ArgErr()
+			}
+		case "trust_caddy_client_ip":
+			if err := parseBoolFlag(d, &m.TrustCaddyClientIP); err != nil {
+				return err
+			}
+		case "enforce_rules_for_whitelist":
+			if err := parseBoolFlag(d, &m.EnforceRulesForWhitelist); err != nil {
+				return err
 			}
 		case "ip_blacklist_file":
 			if !d.NextArg() {
@@ -177,17 +187,8 @@ func (m *Argus) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 		case "log_json":
-			if d.NextArg() {
-				b, err := strconv.ParseBool(d.Val())
-				if err != nil {
-					return d.Errf("invalid log_json value %q: %v", d.Val(), err)
-				}
-				m.LogJSON = b
-				if d.NextArg() {
-					return d.ArgErr()
-				}
-			} else {
-				m.LogJSON = true
+			if err := parseBoolFlag(d, &m.LogJSON); err != nil {
+				return err
 			}
 		case "log_roll":
 			lr, err := parseLogRollCaddyfile(d)
@@ -196,22 +197,31 @@ func (m *Argus) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			}
 			m.LogRoll = lr
 		case "redact_sensitive_data":
-			if d.NextArg() {
-				b, err := strconv.ParseBool(d.Val())
-				if err != nil {
-					return d.Errf("invalid redact_sensitive_data value %q: %v", d.Val(), err)
-				}
-				m.RedactSensitiveData = b
-				if d.NextArg() {
-					return d.ArgErr()
-				}
-			} else {
-				m.RedactSensitiveData = true
+			if err := parseBoolFlag(d, &m.RedactSensitiveData); err != nil {
+				return err
 			}
 		default:
 			return d.Errf("unrecognized argus directive: %s", d.Val())
 		}
 	}
+	return nil
+}
+
+// A bare switch enables it; an optional explicit boolean overrides the default.
+func parseBoolFlag(d *caddyfile.Dispenser, dest *bool) error {
+	name := d.Val()
+	if !d.NextArg() {
+		*dest = true
+		return nil
+	}
+	v, err := strconv.ParseBool(d.Val())
+	if err != nil {
+		return d.Errf("invalid %s value %q: %v", name, d.Val(), err)
+	}
+	if d.NextArg() {
+		return d.ArgErr()
+	}
+	*dest = v
 	return nil
 }
 
@@ -294,17 +304,8 @@ func parseMMDBCaddyfile(d *caddyfile.Dispenser) (MMDBConfig, error) {
 			}
 			mc.IgnoreValues = append(mc.IgnoreValues, args...)
 		case "invert":
-			if d.NextArg() {
-				b, err := strconv.ParseBool(d.Val())
-				if err != nil {
-					return mc, d.Errf("invalid mmdb invert value %q: %v", d.Val(), err)
-				}
-				mc.Invert = b
-				if d.NextArg() {
-					return mc, d.ArgErr()
-				}
-			} else {
-				mc.Invert = true
+			if err := parseBoolFlag(d, &mc.Invert); err != nil {
+				return mc, err
 			}
 		case "var_prefix":
 			if !d.NextArg() {
@@ -416,15 +417,16 @@ func (m *Argus) Provision(ctx caddy.Context) error {
 	m.enforceGlobalBans = m.UseDynamicBans == nil || *m.UseDynamicBans
 	m.app = acquireApp(ctx)
 
-	dl, err := newDecisionLogger(m.LogPath, m.LogSeverity, m.LogRoll, m.RedactSensitiveData, m.logger)
+	dl, err := m.app.newDecisionLogger(m.LogPath, m.LogSeverity, m.LogRoll, m.RedactSensitiveData, m.logger)
 	if err != nil {
 		return err
 	}
 	m.decisions = dl
 
-	var reg *prometheus.Registry
-	if ctx.Context != nil {
-		reg = ctx.GetMetricsRegistry()
+	reg := ctx.GetMetricsRegistry()
+	if _, err := registerAppMetrics(reg, m.app); err != nil {
+		_ = m.Cleanup()
+		return err
 	}
 	metrics, err := registerArgusMetrics(reg)
 	if err != nil {
@@ -464,7 +466,7 @@ func (m *Argus) Provision(ctx caddy.Context) error {
 	}
 
 	for _, mc := range m.MMDBs {
-		reader, key, err := m.app.AcquireMMDB(mc.DBPath, mc.DatabaseType)
+		reader, key, err := m.app.acquireMMDB(mc.DBPath, mc.DatabaseType, mc.Name)
 		if err != nil {
 			_ = m.Cleanup()
 			return err
@@ -477,12 +479,13 @@ func (m *Argus) Provision(ctx caddy.Context) error {
 	}
 
 	if len(m.RuleFiles) > 0 {
-		rs, err := newRuleSet(m.RuleFiles, m.logger)
+		rs, key, err := m.app.AcquireRuleSet(m.RuleFiles)
 		if err != nil {
 			_ = m.Cleanup()
 			return err
 		}
 		m.rules = rs
+		m.rulesKey = key
 	}
 
 	m.logger.Info("Argus handler provisioned",
@@ -500,7 +503,8 @@ func (m *Argus) Provision(ctx caddy.Context) error {
 func (m *Argus) Cleanup() error {
 	var firstErr error
 	if m.rules != nil {
-		m.rules.Close()
+		m.app.ReleaseRuleSet(m.rulesKey)
+		m.rulesKey = ""
 		m.rules = nil
 	}
 	if m.app != nil {
@@ -520,7 +524,7 @@ func (m *Argus) Cleanup() error {
 			m.dnsBlacklistKey = ""
 		}
 		for _, entry := range m.mmdbHandlers {
-			m.app.ReleaseMMDB(entry.key)
+			m.app.releaseMMDB(entry.key, entry.cfg.Name)
 		}
 		m.mmdbHandlers = nil
 	}
@@ -536,13 +540,16 @@ func (m *Argus) Cleanup() error {
 // ServeHTTP inspects request metadata only and passes the original
 // http.ResponseWriter untouched to `next` when allowed (preserving sendfile).
 func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	addr, addrErr := remoteAddress(r.RemoteAddr)
+	addr, addrErr := clientAddress(r, m.TrustCaddyClientIP)
 	clientIP := ""
 	if addrErr == nil {
 		clientIP = addr.String()
 	}
 
 	whitelisted := addrErr == nil && m.ipWhitelist.Contains(addr)
+	if whitelisted && !m.EnforceRulesForWhitelist {
+		return next.ServeHTTP(w, r)
+	}
 
 	if !whitelisted && addrErr == nil {
 		// 1. Static IP/CIDR blacklist.
@@ -604,14 +611,15 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 			if eval.ShouldEnforce {
 				caddyhttp.SetVar(r.Context(), varPrefix+"_action", "block")
 				return m.reject(w, r, entry.cfg.StatusCode, "Forbidden\n", securityEvent{
-					Level:     zapcore.WarnLevel,
-					Msg:       "request blocked by MMDB lookup",
-					Component: comp,
-					Action:    "block",
-					RuleID:    ruleID,
-					Reason:    eval.ValuesStr,
-					ClientIP:  clientIP,
-					Status:    entry.cfg.StatusCode,
+					Level:        zapcore.WarnLevel,
+					Msg:          "request blocked by MMDB lookup",
+					Component:    comp,
+					Action:       "block",
+					RuleID:       ruleID,
+					Reason:       eval.ValuesStr,
+					MetricReason: eval.MetricReason,
+					ClientIP:     clientIP,
+					Status:       entry.cfg.StatusCode,
 					Extra: []zap.Field{
 						zap.String("mmdb_name", entry.cfg.Name),
 						zap.Strings("mmdb_values", eval.Values),
@@ -619,11 +627,7 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 				})
 			}
 			caddyhttp.SetVar(r.Context(), varPrefix+"_action", "monitor")
-			metricReason := eval.ValuesStr
-			if len(eval.Values) > 0 {
-				metricReason = eval.Values[0]
-			}
-			m.metrics.inc(comp, "monitor", metricReason)
+			m.metrics.inc(comp, "monitor", eval.MetricReason)
 			m.decisions.Log(r, securityEvent{
 				Level:     zapcore.InfoLevel,
 				Msg:       "MMDB match (monitor mode)",
@@ -691,7 +695,11 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 }
 
 func (m *Argus) reject(w http.ResponseWriter, r *http.Request, status int, body string, ev securityEvent) error {
-	m.metrics.inc(ev.Component, ev.Action, ev.Reason)
+	reason := ev.MetricReason
+	if reason == "" {
+		reason = ev.Reason
+	}
+	m.metrics.inc(ev.Component, ev.Action, reason)
 	m.decisions.Log(r, ev)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")

@@ -3,6 +3,8 @@ package argus
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -33,6 +35,113 @@ func (m argusMetrics) inc(component, action, reason string) {
 	}
 }
 
+// A registry owns a single collector. Resolve the current App on every scrape
+// so neither quota gauge callbacks nor health gauges pin retired handlers.
+type appMetrics struct {
+	app atomic.Pointer[App]
+}
+
+var (
+	buildEpochDesc = prometheus.NewDesc("caddy_argus_mmdb_build_epoch", "Build time of the active MMDB in Unix seconds.", []string{"name"}, nil)
+	nodesDesc      = prometheus.NewDesc("caddy_argus_mmdb_nodes", "Number of search tree nodes in the active MMDB.", []string{"name"}, nil)
+	entriesDesc    = prometheus.NewDesc("caddy_argus_list_entries", "Number of entries in the active Argus list.", []string{"kind", "name"}, nil)
+	errorsDesc     = prometheus.NewDesc("caddy_argus_reload_errors_total", "Failed hot reloads of an Argus resource.", []string{"kind", "name"}, nil)
+)
+
+func registerAppMetrics(reg *prometheus.Registry, a *App) (*appMetrics, error) {
+	if reg == nil {
+		return nil, nil
+	}
+	m := new(appMetrics)
+	m.app.Store(a)
+	if err := reg.Register(m); err != nil {
+		var dup prometheus.AlreadyRegisteredError
+		if !errors.As(err, &dup) {
+			return nil, fmt.Errorf("register Argus health metrics: %w", err)
+		}
+		existing, ok := dup.ExistingCollector.(*appMetrics)
+		if !ok {
+			return nil, fmt.Errorf("incompatible Argus health collector: %w", err)
+		}
+		existing.app.Store(a)
+		m = existing
+	}
+	return m, nil
+}
+
+func (*appMetrics) Describe(ch chan<- *prometheus.Desc) {
+	ch <- buildEpochDesc
+	ch <- nodesDesc
+	ch <- entriesDesc
+	ch <- errorsDesc
+}
+
+func (m *appMetrics) Collect(ch chan<- prometheus.Metric) {
+	a := m.app.Load()
+	// Copy values, not handles. Never hold an App lock while sending on ch.
+	type label struct{ kind, name string }
+	type sample struct{ entries, epoch, failures uint64 }
+	samples := make(map[label]sample)
+	a.mu.Lock()
+	for _, e := range a.ipSets {
+		s := e.val
+		kind := "ip_blacklist"
+		if s.strict {
+			kind = "ip_whitelist"
+		}
+		samples[label{kind, s.metricName}] = sample{entries: uint64(s.Count()), failures: s.reloadErrors.Load()}
+	}
+	for name, e := range a.dnsSets {
+		samples[label{"dns_blacklist", name}] = sample{entries: uint64(e.val.Count()), failures: e.val.reloadErrors.Load()}
+	}
+	for _, e := range a.ruleSets {
+		name := e.val.paths[0]
+		if len(e.val.paths) > 1 {
+			name = fmt.Sprintf("%q", e.val.paths)
+		}
+		samples[label{"rules", name}] = sample{entries: uint64(e.val.Count()), failures: e.val.reloadErrors.Load()}
+	}
+	for _, e := range a.mmdbs {
+		db := e.val
+		for name := range db.names {
+			if name == "" {
+				name = db.path
+			}
+			key := label{"mmdb", name}
+			// If distinct databases reuse a name, expose the oldest build and
+			// its node count, and count failures from all contributing readers.
+			v, seen := samples[key]
+			epoch, nodes := db.buildEpoch.Load(), db.nodeCount.Load()
+			if !seen || epoch < v.epoch || (epoch == v.epoch && nodes < v.entries) {
+				v.epoch = epoch
+				v.entries = nodes
+			}
+			v.failures += db.reloadErrors.Load()
+			samples[key] = v
+		}
+	}
+	a.mu.Unlock()
+	now := time.Now()
+	var bans float64
+	a.banMu.Lock()
+	for _, rec := range a.globalBans {
+		if !rec.expiredAt(now) {
+			bans++
+		}
+	}
+	a.banMu.Unlock()
+	ch <- prometheus.MustNewConstMetric(entriesDesc, prometheus.GaugeValue, bans, "global_bans", "global")
+	for l, v := range samples {
+		if l.kind == "mmdb" {
+			ch <- prometheus.MustNewConstMetric(buildEpochDesc, prometheus.GaugeValue, float64(v.epoch), l.name)
+			ch <- prometheus.MustNewConstMetric(nodesDesc, prometheus.GaugeValue, float64(v.entries), l.name)
+		} else {
+			ch <- prometheus.MustNewConstMetric(entriesDesc, prometheus.GaugeValue, float64(v.entries), l.kind, l.name)
+		}
+		ch <- prometheus.MustNewConstMetric(errorsDesc, prometheus.CounterValue, float64(v.failures), l.kind, l.name)
+	}
+}
+
 type quotaMetrics struct {
 	countedBytes       prometheus.Counter
 	blocked            prometheus.Counter
@@ -42,14 +151,19 @@ type quotaMetrics struct {
 	bans               *prometheus.CounterVec
 }
 
-func registerMetrics(registry *prometheus.Registry, statePath, policy string) (quotaMetrics, error) {
+func registerMetrics(registry *prometheus.Registry, app *App, statePath, policy string) (quotaMetrics, error) {
 	if registry == nil {
-		return quotaMetrics{}, errors.New("bandwidth quota metrics registry is unavailable")
+		// Standalone contexts have no Caddy registry. Keep counter calls usable.
+		registry = prometheus.NewRegistry()
 	}
-	if err := registerStateGauges(registry, statePath); err != nil {
+	source, err := registerAppMetrics(registry, app)
+	if err != nil {
 		return quotaMetrics{}, err
 	}
-	if err := registerBanGauge(registry, statePath, policy); err != nil {
+	if err := registerStateGauges(registry, source, statePath); err != nil {
+		return quotaMetrics{}, err
+	}
+	if err := registerBanGauge(registry, source, statePath, policy); err != nil {
 		return quotaMetrics{}, err
 	}
 	countedBytes, err := registerCounter(registry, prometheus.CounterOpts{
@@ -149,7 +263,7 @@ func registerCounterVec(registry *prometheus.Registry, options prometheus.Counte
 }
 
 // registerStateGauges exposes persistence health per state path.
-func registerStateGauges(registry *prometheus.Registry, statePath string) error {
+func registerStateGauges(registry *prometheus.Registry, source *appMetrics, statePath string) error {
 	labels := prometheus.Labels{"state_path": statePath}
 	gauges := []struct {
 		name  string
@@ -175,11 +289,11 @@ func registerStateGauges(registry *prometheus.Registry, statePath string) error 
 			Help:        gauge.help,
 			ConstLabels: labels,
 		}, func() float64 {
-			status, ok := lookupManagerStatus(statePath)
-			if !ok {
+			manager := source.app.Load().usageManager(statePath)
+			if manager == nil {
 				return 0
 			}
-			return value(status)
+			return value(manager.status())
 		})
 		if err := registry.Register(collector); err != nil {
 			var alreadyRegistered prometheus.AlreadyRegisteredError
@@ -192,7 +306,7 @@ func registerStateGauges(registry *prometheus.Registry, statePath string) error 
 	return nil
 }
 
-func registerBanGauge(registry *prometheus.Registry, statePath, policy string) error {
+func registerBanGauge(registry *prometheus.Registry, source *appMetrics, statePath, policy string) error {
 	collector := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Namespace:   "caddy",
 		Subsystem:   "bandwidth_quota",
@@ -200,7 +314,10 @@ func registerBanGauge(registry *prometheus.Registry, statePath, policy string) e
 		Help:        "Number of currently active repeat-offender bans for a state_path and policy.",
 		ConstLabels: prometheus.Labels{"state_path": statePath, "policy": policy},
 	}, func() float64 {
-		return float64(lookupActiveBansCount(statePath, policy))
+		if m := source.app.Load().usageManager(statePath); m != nil {
+			return float64(m.activeBansCount(policy))
+		}
+		return 0
 	})
 	if err := registry.Register(collector); err != nil {
 		var alreadyRegistered prometheus.AlreadyRegisteredError

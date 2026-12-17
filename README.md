@@ -17,7 +17,7 @@ Argus unites four focused Caddy modules onto a single shared Caddy App (`argus`)
     order bandwidth_quota before encode
 }
 
-https://mirror.example.edu.cn {
+https://example.com {
     argus {
         rule_file /etc/caddy/argus/crawler-policy.json
         ip_blacklist_file /etc/caddy/argus/blacklist/crawler-ip-blacklist.txt
@@ -47,11 +47,10 @@ https://mirror.example.edu.cn {
         redact_sensitive_data
     }
 
-    # Tightened ISO policy: any /32 (v4) or /64 (v6) hitting 15 GiB/24h a second time
-    # receives an automatic permanent (or decaying TTL) ban across the site.
+    # Tightened policy
     @iso_downloads {
         method GET
-        path /ubuntu-releases/* /ubuntu-cd/* /archlinux/iso/* /debian-cd/*
+        path /ubuntu-releases/* /archlinux/iso/*
     }
     bandwidth_quota @iso_downloads {
         policy iso
@@ -71,7 +70,7 @@ https://mirror.example.edu.cn {
         log_path /var/log/caddy/argus/argus.log
     }
 
-    # General repository quota sharing the same compacted bbolt state_path.
+    # General repository quota
     @repo_downloads {
         method GET
         path /debian/* /ubuntu/* /archlinux/*
@@ -94,9 +93,19 @@ https://mirror.example.edu.cn {
 }
 ```
 
+## Request identity and shared resources
+
+- Whitelisted IPs skip **all** `argus` checks, including request rules. Set `enforce_rules_for_whitelist` in `argus` to keep evaluating request rules for those IPs. `bandwidth_quota` has its own `whitelist_file`.
+- Both handlers use the direct TCP peer by default. Behind a proxy, configure Caddy's `trusted_proxies` first, then enable `trust_caddy_client_ip` in **each** handler that should use Caddy's verified `client_ip`. Missing or invalid values fall back to the peer. Neither handler reads `X-Forwarded-For` directly.
+- Both switches default to `false`. Use a bare directive or an explicit `true`/`false` in the Caddyfile, or a boolean with the same name in JSON.
+- Routes sharing a `state_path` use one quota database. Identical ordered `rule_file` lists share compiled rules and watchers. Routes sharing a `log_path` use one writer and roller; the first opener sets rotation until the file is released. Keep rotation settings consistent. Severity and query redaction remain per route.
+
 ## Prometheus Metrics
 
-- `caddy_argus_decisions_total{component,action,reason}`
+- `caddy_argus_decisions_total{component,action,reason}` — MMDB reasons are configured matching prefixes/values, `mmdb_inverted`, or `mmdb_match`. Full matched values remain in the JSON log and `<var_prefix>_values`.
+- `caddy_argus_mmdb_build_epoch{name}` (Unix seconds), `caddy_argus_mmdb_nodes{name}` — by configured MMDB name.
+- `caddy_argus_list_entries{kind,name}` — `ip_blacklist`, `ip_whitelist`, `dns_blacklist`, `rules`, or `global_bans`. Names identify absolute list paths, inline list fingerprints, ordered rule paths, or `global` for active global bans.
+- `caddy_argus_reload_errors_total{kind,name}` — failed file reloads by list or `mmdb` name. The previous snapshot stays active.
 - `caddy_bandwidth_quota_counted_bytes_total`, `caddy_bandwidth_quota_policy_counted_bytes_total{policy}`
 - `caddy_bandwidth_quota_blocked_requests_total`, `caddy_bandwidth_quota_policy_blocked_requests_total{policy,reason}`
 - `caddy_bandwidth_quota_strikes_total{policy}`, `caddy_bandwidth_quota_bans_total{policy,scope}`, `caddy_bandwidth_quota_active_bans{state_path,policy}`

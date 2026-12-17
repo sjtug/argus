@@ -82,23 +82,15 @@ func TestStrikeBanSecondBreachPermanentAndGlobalSync(t *testing.T) {
 	clock := &syncClock{t: time.Unix(1_700_000_000, 0)}
 
 	app := &App{logger: zap.NewNop()}
-	app.initMaps()
-
-	manager := buildUsageManager(dbPath, minimumRetention, rotationPolicy{}, zap.NewNop())
-	manager.now = clock.Now
-	manager.lastNow = clock.Now().Unix()
-	if err := manager.open(); err != nil {
-		t.Fatal(err)
+	defer app.Stop()
+	manager := app.AcquireUsageManager(dbPath, minimumRetention, rotationPolicy{})
+	if !manager.waitLoaded(testLoadTimeout) {
+		t.Fatal("history did not load")
 	}
-	manager.start()
-	manager.waitLoaded(time.Second)
-	closed := false
-	defer func() {
-		if !closed {
-			manager.close()
-		}
-	}()
-	app.RegisterManager(dbPath, manager)
+	manager.mu.Lock()
+	manager.now = clock.Now
+	manager.lastNow.Store(clock.Now().Unix())
+	manager.mu.Unlock()
 
 	sp, err := (&StrikeBanConfig{
 		Threshold:   2,
@@ -201,12 +193,11 @@ func TestStrikeBanSecondBreachPermanentAndGlobalSync(t *testing.T) {
 
 	// Verify ban survives database rotation compaction AND full restart.
 	manager.rotateAt(now)
-	manager.close()
-	closed = true
+	app.ReleaseUsageManager(dbPath, manager)
 
 	reopened := buildUsageManager(dbPath, minimumRetention, rotationPolicy{}, zap.NewNop())
 	reopened.now = clock.Now
-	reopened.lastNow = clock.Now().Unix()
+	reopened.lastNow.Store(clock.Now().Unix())
 	if err := reopened.open(); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +214,7 @@ func TestStrikeBanDecayingTTLAndIPv6Slash64AndMinWindow(t *testing.T) {
 	clock := &syncClock{t: time.Unix(1_700_100_000, 0)}
 	manager := buildUsageManager("", minimumRetention, rotationPolicy{}, zap.NewNop())
 	manager.now = clock.Now
-	manager.lastNow = clock.Now().Unix()
+	manager.lastNow.Store(clock.Now().Unix())
 
 	// Two windows: 1h (50B) and 24h (100B), with min_window = 24h so 1h bursts do NOT strike!
 	windows := []quotaWindow{

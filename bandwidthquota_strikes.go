@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -362,7 +363,7 @@ func (m *usageManager) loadStrikesAndBansLocked() error {
 		return err
 	}
 
-	m.mu.Lock()
+	// open runs before the manager is published or its goroutines start.
 	for k, rec := range loadedStrikes {
 		if _, exists := m.strikes[k]; !exists {
 			m.strikes[k] = rec
@@ -373,7 +374,7 @@ func (m *usageManager) loadStrikesAndBansLocked() error {
 			m.bans[k] = rec
 		}
 	}
-	m.mu.Unlock()
+	m.publishBansLocked()
 
 	if len(expiredBanKeys) > 0 {
 		_ = m.db.Update(func(tx *bolt.Tx) error {
@@ -388,26 +389,25 @@ func (m *usageManager) loadStrikesAndBansLocked() error {
 	return nil
 }
 
-// checkBan returns the active ban for (policy, prefix), lazily expiring stale
-// finite-TTL bans.
-func (m *usageManager) checkBan(policy, prefix string) (banRecord, bool) {
-	key := strikeKey(policy, prefix)
-	now := m.now()
+// Writers publish an immutable copy only when the ban table changes. Expired
+// entries stop matching immediately and are removed by periodic pruning.
+func (m *usageManager) publishBansLocked() {
+	if len(m.bans) == 0 {
+		m.banSnap.Store(nil)
+		return
+	}
+	snapshot := maps.Clone(m.bans)
+	m.banSnap.Store(&snapshot)
+}
 
-	m.mu.Lock()
-	rec, ok := m.bans[key]
-	if !ok {
-		m.mu.Unlock()
-		return banRecord{}, false
+func (m *usageManager) checkBan(policy, prefix string) (banRecord, bool) {
+	snapshot := m.banSnap.Load()
+	if snapshot != nil {
+		if rec, ok := (*snapshot)[strikeKey(policy, prefix)]; ok && !rec.expiredAt(m.now()) {
+			return rec, true
+		}
 	}
-	if rec.expiredAt(now) {
-		delete(m.bans, key)
-		m.mu.Unlock()
-		m.deleteBanKey(key)
-		return banRecord{}, false
-	}
-	m.mu.Unlock()
-	return rec, true
+	return banRecord{}, false
 }
 
 // recordStrike evaluates a quota breach under strikePolicy. It is idempotent
@@ -422,9 +422,9 @@ func (m *usageManager) recordStrike(policy, prefix string, sp strikePolicy, ua s
 	now := m.now()
 	nowUnix := now.Unix()
 
-	m.mu.Lock()
+	m.strikeMu.Lock()
+	defer m.strikeMu.Unlock()
 	if existing, ok := m.bans[key]; ok && !existing.expiredAt(now) {
-		m.mu.Unlock()
 		return strikeOutcome{BannedNow: false, Ban: existing}
 	}
 
@@ -432,11 +432,9 @@ func (m *usageManager) recordStrike(policy, prefix string, sp strikePolicy, ua s
 	// Prune strikes older than strikeWindow (if bounded).
 	if sp.strikeWindow > 0 && len(sr.Strikes) > 0 {
 		cutoff := now.Add(-sp.strikeWindow).Unix()
-		kept := sr.Strikes[:0]
-		for _, ts := range sr.Strikes {
-			if ts >= cutoff {
-				kept = append(kept, ts)
-			}
+		kept := sr.Strikes
+		for len(kept) > 0 && kept[0] < cutoff {
+			kept = kept[1:]
 		}
 		sr.Strikes = kept
 	}
@@ -446,13 +444,13 @@ func (m *usageManager) recordStrike(policy, prefix string, sp strikePolicy, ua s
 		last := sr.Strikes[len(sr.Strikes)-1]
 		if nowUnix-last < int64(sp.cooldown/time.Second) {
 			count := len(sr.Strikes)
-			m.mu.Unlock()
 			return strikeOutcome{StrikeRecorded: false, StrikeCount: count}
 		}
 	}
 
 	sr.Strikes = append(sr.Strikes, nowUnix)
 	m.strikes[key] = sr
+	m.strikeVersion++
 	count := len(sr.Strikes)
 
 	outcome := strikeOutcome{
@@ -476,28 +474,30 @@ func (m *usageManager) recordStrike(policy, prefix string, sp strikePolicy, ua s
 			ban.ExpiresAt = now.Add(sp.banDuration).Unix()
 		}
 		m.bans[key] = ban
+		m.publishBansLocked()
 		newBan = &ban
 		outcome.BannedNow = true
 		outcome.Ban = ban
 	}
-	srCopy := strikeRecord{Strikes: append([]int64(nil), sr.Strikes...)}
-	m.mu.Unlock()
 
 	// Persist immediately so strikes & bans survive abrupt restarts.
-	m.persistStrikeAndBan(key, srCopy, newBan)
+	m.persistStrikeAndBan(key, sr, newBan)
 	return outcome
 }
 
 func (m *usageManager) upsertBan(rec banRecord) {
 	key := strikeKey(rec.Policy, rec.Prefix)
-	m.mu.Lock()
+	m.strikeMu.Lock()
+	defer m.strikeMu.Unlock()
 	m.bans[key] = rec
-	m.mu.Unlock()
+	m.strikeVersion++
+	m.publishBansLocked()
 	m.persistStrikeAndBan(key, strikeRecord{}, &rec)
 }
 
 func (m *usageManager) removeBan(policy, prefix string, clearStrikes bool) int {
-	m.mu.Lock()
+	m.strikeMu.Lock()
+	defer m.strikeMu.Unlock()
 	var removedKeys []string
 	if policy == "" {
 		for k, rec := range m.bans {
@@ -524,9 +524,10 @@ func (m *usageManager) removeBan(policy, prefix string, clearStrikes bool) int {
 			delete(m.strikes, key)
 		}
 	}
-	m.mu.Unlock()
 
 	if len(removedKeys) > 0 || clearStrikes {
+		m.strikeVersion++
+		m.publishBansLocked()
 		_ = m.updateDB(func(tx *bolt.Tx) error {
 			bb := tx.Bucket(bansBucketName)
 			sb := tx.Bucket(strikesBucketName)
@@ -548,10 +549,12 @@ func (m *usageManager) removeBan(policy, prefix string, clearStrikes bool) int {
 }
 
 func (m *usageManager) listBans(policy string, now time.Time) []banRecord {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]banRecord, 0, len(m.bans))
-	for _, rec := range m.bans {
+	snapshot := m.banSnap.Load()
+	if snapshot == nil {
+		return nil
+	}
+	out := make([]banRecord, 0, len(*snapshot))
+	for _, rec := range *snapshot {
 		if rec.expiredAt(now) {
 			continue
 		}
@@ -566,10 +569,12 @@ func (m *usageManager) listBans(policy string, now time.Time) []banRecord {
 func (m *usageManager) activeBansCount(policy string) int {
 	now := m.now()
 	policy = normalizePolicyName(policy)
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	snapshot := m.banSnap.Load()
+	if snapshot == nil {
+		return 0
+	}
 	n := 0
-	for _, rec := range m.bans {
+	for _, rec := range *snapshot {
 		if rec.Policy == policy && !rec.expiredAt(now) {
 			n++
 		}
@@ -624,7 +629,9 @@ func (m *usageManager) deleteBanKey(key string) {
 	}
 }
 
-func (m *usageManager) pruneExpiredBansLocked(now time.Time) []string {
+func (m *usageManager) pruneExpiredBans(now time.Time) {
+	m.strikeMu.Lock()
+	defer m.strikeMu.Unlock()
 	var expired []string
 	for k, rec := range m.bans {
 		if rec.expiredAt(now) {
@@ -632,7 +639,13 @@ func (m *usageManager) pruneExpiredBansLocked(now time.Time) []string {
 			expired = append(expired, k)
 		}
 	}
-	return expired
+	if len(expired) > 0 {
+		m.strikeVersion++
+		m.publishBansLocked()
+	}
+	for _, key := range expired {
+		m.deleteBanKey(key)
+	}
 }
 
 func truncateUA(ua string, max int) string {
@@ -642,28 +655,22 @@ func truncateUA(ua string, max int) string {
 	return ua[:max]
 }
 
-// snapshotStrikesAndBans copies live strikes and active bans into a snapshot
-// database during rotation compaction.
-func (m *usageManager) snapshotStrikesAndBans(db *bolt.DB, now time.Time) error {
-	m.mu.Lock()
-	strikesCopy := make(map[string]strikeRecord, len(m.strikes))
-	for k, v := range m.strikes {
-		strikesCopy[k] = strikeRecord{Strikes: append([]int64(nil), v.Strikes...)}
-	}
-	bansCopy := make(map[string]banRecord, len(m.bans))
-	for k, v := range m.bans {
-		if !v.expiredAt(now) {
-			bansCopy[k] = v
-		}
-	}
-	m.mu.Unlock()
-
+// snapshotStrikesAndBansLocked replaces both tables in a rotation snapshot.
+// The caller holds strikeMu, not any usage shard lock.
+func (m *usageManager) snapshotStrikesAndBansLocked(db *bolt.DB, now time.Time) error {
 	return db.Update(func(tx *bolt.Tx) error {
+		for _, name := range [][]byte{strikesBucketName, bansBucketName} {
+			if tx.Bucket(name) != nil {
+				if err := tx.DeleteBucket(name); err != nil {
+					return err
+				}
+			}
+		}
 		sb, err := tx.CreateBucketIfNotExists(strikesBucketName)
 		if err != nil {
 			return err
 		}
-		for k, v := range strikesCopy {
+		for k, v := range m.strikes {
 			raw, err := json.Marshal(v)
 			if err != nil {
 				return err
@@ -676,7 +683,10 @@ func (m *usageManager) snapshotStrikesAndBans(db *bolt.DB, now time.Time) error 
 		if err != nil {
 			return err
 		}
-		for k, v := range bansCopy {
+		for k, v := range m.bans {
+			if v.expiredAt(now) {
+				continue
+			}
 			raw, err := json.Marshal(v)
 			if err != nil {
 				return err
@@ -687,16 +697,6 @@ func (m *usageManager) snapshotStrikesAndBans(db *bolt.DB, now time.Time) error 
 		}
 		return nil
 	})
-}
-
-func lookupActiveBansCount(path, policy string) int {
-	managerRegistry.Lock()
-	ref := managerRegistry.managers[path]
-	managerRegistry.Unlock()
-	if ref == nil {
-		return 0
-	}
-	return ref.manager.activeBansCount(policy)
 }
 
 func parseIntegerArgument(dispenser *caddyfile.Dispenser) (int, error) {

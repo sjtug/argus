@@ -22,8 +22,7 @@ const (
 	minimumRotationInterval = time.Minute
 	defaultBackupKeep       = 7
 	backupTimeLayout        = "20060102T150405Z"
-	// snapshotChunkPrefixes bounds how many prefixes are copied out of the
-	// live state per lock acquisition while a rotation snapshot is written.
+	// Bound the number of prefixes copied into each snapshot transaction.
 	snapshotChunkPrefixes = 1024
 )
 
@@ -122,11 +121,11 @@ func (m *usageManager) rotate() {
 	m.rotateAt(time.Now())
 }
 
-// rotateAt rewrites the state database from memory. It runs on the manager's
-// background goroutine, so no flush can interleave with it: usage recorded
-// while the snapshot is written stays dirty and is flushed into the new
-// database afterwards.
+// rotateAt excludes flushes so usage recorded while writing the snapshot
+// remains dirty and will be flushed into the replacement database.
 func (m *usageManager) rotateAt(now time.Time) {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
 	if !m.loaded.Load() {
 		return // History is still loading; try again on the next tick.
 	}
@@ -143,6 +142,9 @@ func (m *usageManager) rotateAt(now time.Time) {
 	started := time.Now()
 	tmpPath := m.path + ".rotate.tmp"
 	_ = os.Remove(tmpPath)
+	m.strikeMu.Lock()
+	version := m.strikeVersion
+	m.strikeMu.Unlock()
 	records, prefixes, err := m.writeSnapshot(tmpPath, now)
 	if err != nil {
 		_ = os.Remove(tmpPath)
@@ -166,7 +168,7 @@ func (m *usageManager) rotateAt(now time.Time) {
 		m.beforeSwap()
 	}
 	previousBytes := fileSize(m.path)
-	if err := m.swapDatabase(tmpPath); err != nil {
+	if err := m.installSnapshot(tmpPath, version, now); err != nil {
 		_ = os.Remove(tmpPath)
 		m.logger.Error("bandwidth quota rotation could not replace the state database", zap.String("path", m.path), zap.Error(err))
 		m.rescheduleRotation(now)
@@ -211,12 +213,15 @@ func (m *usageManager) writeSnapshot(path string, rotatedAt time.Time) (records,
 		}
 	}()
 
-	m.mu.Lock()
-	keys := make([]string, 0, len(m.usage))
-	for prefix := range m.usage {
-		keys = append(keys, prefix)
+	var keys []string
+	for i := range m.shards {
+		s := &m.shards[i]
+		s.mu.Lock()
+		for prefix := range s.usage {
+			keys = append(keys, prefix)
+		}
+		s.mu.Unlock()
 	}
-	m.mu.Unlock()
 	sort.Strings(keys)
 	prefixes = len(keys)
 
@@ -242,13 +247,14 @@ func (m *usageManager) writeSnapshot(path string, rotatedAt time.Time) (records,
 		}
 		chunk := keys[start:min(start+snapshotChunkPrefixes, len(keys))]
 		copies := make([][]usageBucket, len(chunk))
-		m.mu.Lock()
 		for i, prefix := range chunk {
-			if state := m.usage[prefix]; state != nil {
+			s := m.shard(prefix)
+			s.mu.Lock()
+			if state := s.usage[prefix]; state != nil {
 				copies[i] = slices.Clone(state.buckets)
 			}
+			s.mu.Unlock()
 		}
-		m.mu.Unlock()
 
 		written := 0
 		err = db.Update(func(tx *bolt.Tx) error {
@@ -275,7 +281,10 @@ func (m *usageManager) writeSnapshot(path string, rotatedAt time.Time) (records,
 		records += written
 	}
 
-	if err = m.snapshotStrikesAndBans(db, rotatedAt); err != nil {
+	m.strikeMu.Lock()
+	err = m.snapshotStrikesAndBansLocked(db, rotatedAt)
+	m.strikeMu.Unlock()
+	if err != nil {
 		return 0, 0, fmt.Errorf("snapshot strikes and bans: %w", err)
 	}
 
@@ -288,6 +297,25 @@ func (m *usageManager) writeSnapshot(path string, rotatedAt time.Time) (records,
 		return 0, 0, fmt.Errorf("close snapshot database: %w", closeErr)
 	}
 	return records, prefixes, nil
+}
+
+// Unlike usage, strikes/bans are persisted immediately. If one changed while
+// writing or archiving the snapshot, refresh the two small tables before the
+// swap. Do not block strike writers for the duration of the usage copy/backup.
+func (m *usageManager) installSnapshot(path string, version uint64, now time.Time) error {
+	m.strikeMu.Lock()
+	defer m.strikeMu.Unlock()
+	if version != m.strikeVersion {
+		db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: persistenceTimeout})
+		if err != nil {
+			return err
+		}
+		err = m.snapshotStrikesAndBansLocked(db, now)
+		if err := errors.Join(err, db.Close()); err != nil {
+			return err
+		}
+	}
+	return m.swapDatabase(path)
 }
 
 // swapDatabase atomically replaces the live database file with the snapshot

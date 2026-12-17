@@ -2,8 +2,10 @@ package argus
 
 import (
 	"fmt"
+	"hash/maphash"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,6 +93,7 @@ func (c *MMDBConfig) normalizeAndValidate() error {
 type mmdbMatch struct {
 	Values        []string
 	ValuesStr     string
+	MetricReason  string
 	Matched       bool
 	ShouldEnforce bool
 }
@@ -101,20 +104,24 @@ func (c *MMDBConfig) evaluate(record any) mmdbMatch {
 	values := extractMMDBValues(record, c.Field, c.Delimiter)
 	filtered := make([]string, 0, len(values))
 	for _, v := range values {
-		if matchesAnyExact(v, c.IgnoreValues) || matchesAnyPrefix(v, c.IgnorePrefixes) {
+		if configuredMatch(v, c.IgnoreValues, c.IgnorePrefixes) != "" {
 			continue
 		}
 		filtered = append(filtered, v)
 	}
 
 	hasFilter := len(c.MatchValues) > 0 || len(c.MatchPrefixes) > 0
+	metricReason := "mmdb_match"
 	var matchedVals []string
 	if len(filtered) > 0 {
 		if !hasFilter {
 			matchedVals = filtered
 		} else {
 			for _, v := range filtered {
-				if matchesAnyExact(v, c.MatchValues) || matchesAnyPrefix(v, c.MatchPrefixes) {
+				if match := configuredMatch(v, c.MatchValues, c.MatchPrefixes); match != "" {
+					if len(matchedVals) == 0 {
+						metricReason = match
+					}
 					matchedVals = append(matchedVals, v)
 				}
 			}
@@ -133,6 +140,7 @@ func (c *MMDBConfig) evaluate(record any) mmdbMatch {
 		return mmdbMatch{
 			Values:        filtered,
 			ValuesStr:     valStr,
+			MetricReason:  "mmdb_inverted",
 			Matched:       true,
 			ShouldEnforce: c.Mode == mmdbModeEnforce,
 		}
@@ -147,6 +155,7 @@ func (c *MMDBConfig) evaluate(record any) mmdbMatch {
 	return mmdbMatch{
 		Values:        matchedVals,
 		ValuesStr:     joinValues(matchedVals, c.Delimiter),
+		MetricReason:  metricReason,
 		Matched:       true,
 		ShouldEnforce: c.Mode == mmdbModeEnforce,
 	}
@@ -265,35 +274,42 @@ func isEmptyRecord(record any) bool {
 	}
 }
 
-func matchesAnyPrefix(val string, prefixes []string) bool {
+// Return only a configured string, never a raw database value, for metrics.
+func configuredMatch(val string, exact, prefixes []string) string {
+	for _, v := range exact {
+		if v != "" && val == v {
+			return v
+		}
+	}
 	for _, p := range prefixes {
 		if p != "" && strings.HasPrefix(val, p) {
-			return true
+			return p
 		}
 	}
-	return false
+	return ""
 }
 
-func matchesAnyExact(val string, targets []string) bool {
-	for _, t := range targets {
-		if t != "" && val == t {
-			return true
-		}
-	}
-	return false
+// Keep neighboring read counters on separate cache lines.
+type mmdbStripe struct {
+	sync.RWMutex
+	_ [64]byte
 }
 
-// mmdbReader wraps a hot-reloadable maxminddb.Reader protected by an RWMutex so
-// concurrent Lookup calls never access a closed mmap during reload or shutdown.
+// Lookup holds one stripe through decoding. Writers take all stripes in order
+// to drain existing readers before detaching the old mmap.
 type mmdbReader struct {
 	path         string
 	expectedType string
 	logger       *zap.Logger
 
-	mu         sync.RWMutex
-	reader     *maxminddb.Reader
-	buildEpoch atomic.Uint64
-	nodeCount  atomic.Uint64
+	stripes      [32]mmdbStripe
+	seed         maphash.Seed
+	closed       bool
+	names        map[string]int // configured aliases, guarded by App.mu
+	reloadErrors atomic.Uint64
+	reader       *maxminddb.Reader
+	buildEpoch   atomic.Uint64
+	nodeCount    atomic.Uint64
 
 	watcher *fileWatcher
 }
@@ -305,6 +321,8 @@ func newMMDBReader(path, expectedType string, logger *zap.Logger) (*mmdbReader, 
 	r := &mmdbReader{
 		path:         path,
 		expectedType: expectedType,
+		seed:         maphash.MakeSeed(),
+		names:        make(map[string]int),
 		logger:       logger,
 	}
 	if err := r.reload(); err != nil {
@@ -312,6 +330,7 @@ func newMMDBReader(path, expectedType string, logger *zap.Logger) (*mmdbReader, 
 	}
 	w, err := newFileWatcher(path, logger, func() {
 		if err := r.reload(); err != nil {
+			r.reloadErrors.Add(1)
 			r.logger.Warn("MMDB hot-reload failed; keeping previous database",
 				zap.String("path", r.path),
 				zap.Error(err),
@@ -329,6 +348,18 @@ func newMMDBReader(path, expectedType string, logger *zap.Logger) (*mmdbReader, 
 	return r, nil
 }
 
+func (r *mmdbReader) lockAll() {
+	for i := range r.stripes {
+		r.stripes[i].Lock()
+	}
+}
+
+func (r *mmdbReader) unlockAll() {
+	for i := len(r.stripes) - 1; i >= 0; i-- {
+		r.stripes[i].Unlock()
+	}
+}
+
 func (r *mmdbReader) reload() error {
 	next, err := maxminddb.Open(r.path)
 	if err != nil {
@@ -340,16 +371,20 @@ func (r *mmdbReader) reload() error {
 		return fmt.Errorf("unexpected MMDB database_type %q in %q (expected %q)", meta.DatabaseType, r.path, r.expectedType)
 	}
 
-	r.mu.Lock()
+	r.lockAll()
+	if r.closed {
+		r.unlockAll()
+		_ = next.Close()
+		return os.ErrClosed
+	}
 	old := r.reader
 	r.reader = next
-	r.mu.Unlock()
-
+	r.buildEpoch.Store(uint64(meta.BuildEpoch))
+	r.nodeCount.Store(uint64(meta.NodeCount))
+	r.unlockAll()
 	if old != nil {
 		_ = old.Close()
 	}
-	r.buildEpoch.Store(uint64(meta.BuildEpoch))
-	r.nodeCount.Store(uint64(meta.NodeCount))
 	r.logger.Info("MMDB loaded",
 		zap.String("path", r.path),
 		zap.String("database_type", meta.DatabaseType),
@@ -366,15 +401,14 @@ func (r *mmdbReader) Lookup(addr netip.Addr) (any, error) {
 		return nil, nil
 	}
 	ip := net.IP(addr.Unmap().AsSlice())
-	r.mu.RLock()
-	reader := r.reader
-	if reader == nil {
-		r.mu.RUnlock()
+	stripe := &r.stripes[maphash.Bytes(r.seed, ip)%uint64(len(r.stripes))]
+	stripe.RLock()
+	defer stripe.RUnlock()
+	if r.reader == nil {
 		return nil, nil
 	}
 	var record any
-	err := reader.Lookup(ip, &record)
-	r.mu.RUnlock()
+	err := r.reader.Lookup(ip, &record)
 	if err != nil {
 		return nil, err
 	}
@@ -388,10 +422,11 @@ func (r *mmdbReader) Close() {
 	if r.watcher != nil {
 		r.watcher.Close()
 	}
-	r.mu.Lock()
+	r.lockAll()
+	r.closed = true
 	old := r.reader
 	r.reader = nil
-	r.mu.Unlock()
+	r.unlockAll()
 	if old != nil {
 		_ = old.Close()
 	}

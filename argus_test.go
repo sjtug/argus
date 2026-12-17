@@ -500,7 +500,7 @@ func TestAdminAPIBansCRUD(t *testing.T) {
 
 // writeTestMMDB builds a minimal, spec-valid MaxMind DB v2 file containing a
 // single IP entry mapped to an arbitrary map record.
-func writeTestMMDB(t *testing.T, path, databaseType string, addr netip.Addr, record map[string]any) {
+func writeTestMMDB(t testing.TB, path, databaseType string, addr netip.Addr, record map[string]any) {
 	t.Helper()
 	var bits [128]byte
 	if addr.Is4() {

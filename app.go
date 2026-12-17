@@ -1,7 +1,9 @@
 package argus
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -22,21 +24,26 @@ func init() {
 	caddy.RegisterModule(AdminAPI{})
 }
 
-// App is the shared Caddy App (`argus`) that coordinates hot-reloadable IP/DNS
-// lists, general MMDB readers, and dynamic global strike bans across all
-// `argus` and `bandwidth_quota` handler instances.
+// App owns the file watchers, compiled rules, MMDB readers, quota managers,
+// decision log writers and global bans shared by Argus and BandwidthQuota.
+// When both locks are needed, take mu before banMu.
 type App struct {
 	logger *zap.Logger
 
-	mu      sync.Mutex
-	ipSets  map[string]*refEntry[*ipSet]
-	dnsSets map[string]*refEntry[*dnsSet]
-	mmdbs   map[string]*refEntry[*mmdbReader]
+	mu         sync.Mutex
+	ipSets     resourcePool[*ipSet]
+	dnsSets    resourcePool[*dnsSet]
+	mmdbs      resourcePool[*mmdbReader]
+	ruleSets   resourcePool[*ruleSet]
+	managers   map[string]*refEntry[*usageManager]
+	logWriters map[string]*refEntry[*logWriter]
+	// One pool reference per App (not per route) keeps exclusive files open
+	// while Caddy provisions a replacement before stopping its predecessor.
+	files *caddy.UsagePool
 
 	banMu         sync.Mutex
 	globalBans    map[string]banRecord // key: policy + "\x00" + prefix
 	globalBanSnap atomic.Pointer[dynamicBanSnapshot]
-	managers      map[string]*usageManager // registered state_path -> manager for admin API
 }
 
 type refEntry[T any] struct {
@@ -44,10 +51,45 @@ type refEntry[T any] struct {
 	refs int
 }
 
+// resourcePool owns a set of hot-reloadable resources. App.mu protects all
+// operations, including creation and closing the last reference.
+type resourcePool[T interface{ Close() }] map[string]*refEntry[T]
+
+func (p resourcePool[T]) acquire(key string, open func() (T, error)) (T, string, error) {
+	if e := p[key]; e != nil {
+		e.refs++
+		return e.val, key, nil
+	}
+	v, err := open()
+	if err != nil {
+		return v, "", err
+	}
+	p[key] = &refEntry[T]{val: v, refs: 1}
+	return v, key, nil
+}
+
+func (p resourcePool[T]) release(key string) {
+	if e := p[key]; e != nil {
+		e.refs--
+		if e.refs == 0 {
+			e.val.Close()
+			delete(p, key)
+		}
+	}
+}
+
+func (p resourcePool[T]) closeAll() {
+	for _, e := range p {
+		e.val.Close()
+	}
+	clear(p)
+}
+
 type dynamicBanSnapshot struct {
-	trie    *iptrie.Trie
-	exact   map[netip.Prefix]banRecord
-	records []banRecord
+	trie *iptrie.Trie
+	// ContainingNetworks returns IPv6-normalized prefixes, not their values.
+	// Only consulted for expired longest matches, never for a miss or live hit.
+	networks map[netip.Prefix]*banRecord
 }
 
 var (
@@ -66,29 +108,36 @@ func (*App) CaddyModule() caddy.ModuleInfo {
 
 func (a *App) Provision(ctx caddy.Context) error {
 	a.logger = ctx.Logger(a)
+	if previous, err := caddy.ActiveContext().AppIfConfigured("argus"); err == nil {
+		if old, ok := previous.(*App); ok {
+			a.files = old.files
+		}
+	}
 	a.initMaps()
-	return nil
+	_, err := registerAppMetrics(ctx.GetMetricsRegistry(), a)
+	return err
 }
 
 func (a *App) initMaps() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ipSets == nil {
-		a.ipSets = make(map[string]*refEntry[*ipSet])
+	if a.ipSets != nil {
+		return
 	}
-	if a.dnsSets == nil {
-		a.dnsSets = make(map[string]*refEntry[*dnsSet])
+	if a.logger == nil {
+		a.logger = zap.NewNop()
 	}
-	if a.mmdbs == nil {
-		a.mmdbs = make(map[string]*refEntry[*mmdbReader])
+	if a.files == nil {
+		a.files = caddy.NewUsagePool()
 	}
+	a.ipSets = make(resourcePool[*ipSet])
+	a.dnsSets = make(resourcePool[*dnsSet])
+	a.mmdbs = make(resourcePool[*mmdbReader])
+	a.ruleSets = make(resourcePool[*ruleSet])
+	a.managers = make(map[string]*refEntry[*usageManager])
+	a.logWriters = make(map[string]*refEntry[*logWriter])
 	a.banMu.Lock()
-	if a.globalBans == nil {
-		a.globalBans = make(map[string]banRecord)
-	}
-	if a.managers == nil {
-		a.managers = make(map[string]*usageManager)
-	}
+	a.globalBans = make(map[string]banRecord)
 	a.banMu.Unlock()
 }
 
@@ -99,67 +148,62 @@ func (a *App) Start() error {
 func (a *App) Stop() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for k, e := range a.ipSets {
-		e.val.Close()
-		delete(a.ipSets, k)
+	a.ipSets.closeAll()
+	a.dnsSets.closeAll()
+	a.mmdbs.closeAll()
+	a.ruleSets.closeAll()
+	var err error
+	for k := range a.managers {
+		_, closeErr := a.files.Delete(managerPath(k))
+		err = errors.Join(err, closeErr)
+		delete(a.managers, k)
 	}
-	for k, e := range a.dnsSets {
-		e.val.Close()
-		delete(a.dnsSets, k)
+	for k := range a.logWriters {
+		_, closeErr := a.files.Delete(logPath(k))
+		err = errors.Join(err, closeErr)
+		delete(a.logWriters, k)
 	}
-	for k, e := range a.mmdbs {
-		e.val.Close()
-		delete(a.mmdbs, k)
-	}
-	return nil
+	a.banMu.Lock()
+	clear(a.globalBans)
+	a.globalBanSnap.Store(nil)
+	a.banMu.Unlock()
+	return err
 }
 
-// AcquireIPSet returns a reference-counted hot-reloading IP set. Inline entries
-// create an unshared set; file-only sets are deduplicated by canonical path and
-// strictness so multiple handlers share one trie and one fsnotify watcher.
+// AcquireIPSet deduplicates identical lists, including any inline additions.
 func (a *App) AcquireIPSet(name, path string, inline []string, strict bool) (*ipSet, string, error) {
 	a.initMaps()
-	if len(inline) > 0 || path == "" {
-		s, err := newIPSet(name, path, inline, strict, a.logger)
-		return s, "", err
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, "", fmt.Errorf("resolve IP list path %q: %w", path, err)
+	var abs string
+	if path != "" {
+		var err error
+		abs, err = filepath.Abs(path)
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve IP list path %q: %w", path, err)
+		}
 	}
 	key := fmt.Sprintf("%t:%s", strict, abs)
-
+	label := abs
+	if len(inline) > 0 {
+		hash := sha256.Sum256([]byte(fmt.Sprintf("%q", inline)))
+		key += fmt.Sprintf("\x00%x", hash)
+		label += fmt.Sprintf("+inline:%x", hash[:6])
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if e, ok := a.ipSets[key]; ok {
-		e.refs++
-		return e.val, key, nil
-	}
-	s, err := newIPSet(name, abs, nil, strict, a.logger)
-	if err != nil {
-		return nil, "", err
-	}
-	a.ipSets[key] = &refEntry[*ipSet]{val: s, refs: 1}
-	return s, key, nil
+	return a.ipSets.acquire(key, func() (*ipSet, error) {
+		s, err := newIPSet(name, abs, inline, strict, a.logger)
+		if err == nil {
+			s.metricName = label
+		}
+		return s, err
+	})
 }
 
-func (a *App) ReleaseIPSet(key string, unshared *ipSet) {
-	if key == "" {
-		if unshared != nil {
-			unshared.Close()
-		}
-		return
-	}
+func (a *App) ReleaseIPSet(key string, set *ipSet) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	e, ok := a.ipSets[key]
-	if !ok {
-		return
-	}
-	e.refs--
-	if e.refs <= 0 {
-		e.val.Close()
-		delete(a.ipSets, key)
+	if e := a.ipSets[key]; e != nil && (set == nil || e.val == set) {
+		a.ipSets.release(key)
 	}
 }
 
@@ -174,36 +218,20 @@ func (a *App) AcquireDNSSet(path string) (*dnsSet, string, error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if e, ok := a.dnsSets[abs]; ok {
-		e.refs++
-		return e.val, abs, nil
-	}
-	d, err := newDNSSet(abs, a.logger)
-	if err != nil {
-		return nil, "", err
-	}
-	a.dnsSets[abs] = &refEntry[*dnsSet]{val: d, refs: 1}
-	return d, abs, nil
+	return a.dnsSets.acquire(abs, func() (*dnsSet, error) { return newDNSSet(abs, a.logger) })
 }
 
 func (a *App) ReleaseDNSSet(key string) {
-	if key == "" {
-		return
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	e, ok := a.dnsSets[key]
-	if !ok {
-		return
-	}
-	e.refs--
-	if e.refs <= 0 {
-		e.val.Close()
-		delete(a.dnsSets, key)
-	}
+	a.dnsSets.release(key)
 }
 
 func (a *App) AcquireMMDB(path, expectedType string) (*mmdbReader, string, error) {
+	return a.acquireMMDB(path, expectedType, "")
+}
+
+func (a *App) acquireMMDB(path, expectedType, name string) (*mmdbReader, string, error) {
 	a.initMaps()
 	if path == "" {
 		return nil, "", nil
@@ -215,53 +243,119 @@ func (a *App) AcquireMMDB(path, expectedType string) (*mmdbReader, string, error
 	key := expectedType + "\x00" + abs
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if e, ok := a.mmdbs[key]; ok {
-		e.refs++
-		return e.val, key, nil
+	db, key, err := a.mmdbs.acquire(key, func() (*mmdbReader, error) { return newMMDBReader(abs, expectedType, a.logger) })
+	if err == nil {
+		db.names[name]++
 	}
-	db, err := newMMDBReader(abs, expectedType, a.logger)
-	if err != nil {
-		return nil, "", err
-	}
-	a.mmdbs[key] = &refEntry[*mmdbReader]{val: db, refs: 1}
-	return db, key, nil
+	return db, key, err
 }
 
 func (a *App) ReleaseMMDB(key string) {
+	a.releaseMMDB(key, "")
+}
+
+func (a *App) releaseMMDB(key, name string) {
 	if key == "" {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e, ok := a.mmdbs[key]
-	if !ok {
+	if !ok || e.val.names[name] == 0 {
 		return
 	}
-	e.refs--
-	if e.refs <= 0 {
-		e.val.Close()
-		delete(a.mmdbs, key)
+	e.val.names[name]--
+	if e.val.names[name] == 0 {
+		delete(e.val.names, name)
 	}
+	a.mmdbs.release(key)
 }
 
-// RegisterManager links a bandwidth_quota usageManager so its global bans sync
-// into Argus and the Admin API can inspect/modify bans across all active managers.
-func (a *App) RegisterManager(statePath string, m *usageManager) {
+// AcquireRuleSet preserves file order: equal-priority rules use it to break ties.
+func (a *App) AcquireRuleSet(paths []string) (*ruleSet, string, error) {
+	if len(paths) == 0 {
+		return nil, "", nil
+	}
+	canonical := make([]string, len(paths))
+	for i, path := range paths {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve rule file path %q: %w", path, err)
+		}
+		canonical[i] = abs
+	}
+	key := strings.Join(canonical, "\x00")
 	a.initMaps()
-	a.banMu.Lock()
-	a.managers[statePath] = m
-	a.banMu.Unlock()
-	if m != nil {
-		a.SyncGlobalBans(m.listBans("", time.Now()))
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ruleSets.acquire(key, func() (*ruleSet, error) { return newRuleSet(canonical, a.logger) })
+}
+
+func (a *App) ReleaseRuleSet(key string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ruleSets.release(key)
+}
+
+// Distinct pool key types keep state files separate from decision log sinks.
+type managerPath string
+type logPath string
+
+// AcquireUsageManager registers the canonical state path with the admin API
+// until the last handler releases it. Only the first owner opens bbolt.
+func (a *App) AcquireUsageManager(path string, retention time.Duration, rotation rotationPolicy) *usageManager {
+	a.initMaps()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.managers[path]
+	if e == nil {
+		// The constructor never returns an error: newUsageManager falls
+		// back to in-memory enforcement if persistence is unavailable.
+		raw, _, _ := a.files.LoadOrNew(managerPath(path), func() (caddy.Destructor, error) {
+			return newUsageManager(path, retention, rotation, a.logger), nil
+		})
+		e = &refEntry[*usageManager]{val: raw.(*usageManager)}
+		a.managers[path] = e
+		a.syncGlobalBans(e.val.listBans("", time.Now()))
+	}
+	e.refs++
+	m := e.val
+	m.mu.Lock()
+	m.retention = max(m.retention, retention)
+	m.mu.Unlock()
+	m.setRotation(rotation)
+	return m
+}
+
+func (a *App) ReleaseUsageManager(path string, m *usageManager) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e := a.managers[path]; e != nil && e.val == m {
+		e.refs--
+		if e.refs == 0 {
+			delete(a.managers, path)
+			_, _ = a.files.Delete(managerPath(path))
+		}
 	}
 }
 
-func (a *App) UnregisterManager(statePath string, m *usageManager) {
-	a.banMu.Lock()
-	if a.managers[statePath] == m {
-		delete(a.managers, statePath)
+func (a *App) usageManager(path string) *usageManager {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e := a.managers[path]; e != nil {
+		return e.val
 	}
-	a.banMu.Unlock()
+	return nil
+}
+
+func (a *App) activeManagers() []*usageManager {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]*usageManager, 0, len(a.managers))
+	for _, e := range a.managers {
+		out = append(out, e.val)
+	}
+	return out
 }
 
 // UpsertGlobalBan adds or updates a global dynamic ban enforced by `argus`.
@@ -293,6 +387,10 @@ func (a *App) RemoveGlobalBan(policy, prefix string) {
 // SyncGlobalBans imports any active global-scoped bans from a loaded manager.
 func (a *App) SyncGlobalBans(records []banRecord) {
 	a.initMaps()
+	a.syncGlobalBans(records)
+}
+
+func (a *App) syncGlobalBans(records []banRecord) {
 	a.banMu.Lock()
 	changed := false
 	for _, rec := range records {
@@ -310,8 +408,7 @@ func (a *App) SyncGlobalBans(records []banRecord) {
 
 func (a *App) rebuildGlobalBansLocked(now time.Time) {
 	trie := iptrie.NewTrie()
-	exact := make(map[netip.Prefix]banRecord, len(a.globalBans))
-	records := make([]banRecord, 0, len(a.globalBans))
+	networks := make(map[netip.Prefix]*banRecord, len(a.globalBans))
 	for k, rec := range a.globalBans {
 		if rec.expiredAt(now) {
 			delete(a.globalBans, k)
@@ -321,24 +418,39 @@ func (a *App) rebuildGlobalBansLocked(now time.Time) {
 		if err != nil {
 			continue
 		}
-		trie.Insert(p, struct{}{})
-		exact[p] = rec
-		records = append(records, rec)
+		if p.Addr().Is4() {
+			p = netip.PrefixFrom(netip.AddrFrom16(p.Addr().As16()), p.Bits()+96)
+		}
+		// Keep the longest-lived policy per prefix. It cannot expire while a
+		// sibling is still active; explicit removals always rebuild the trie.
+		if prev, ok := networks[p]; !ok || preferBan(rec, *prev) {
+			networks[p] = &rec
+		}
 	}
-	if len(records) == 0 {
+	if len(networks) == 0 {
 		a.globalBanSnap.Store(nil)
 		return
 	}
-	a.globalBanSnap.Store(&dynamicBanSnapshot{
-		trie:    trie,
-		exact:   exact,
-		records: records,
-	})
+	for p, rec := range networks {
+		trie.Insert(p, rec)
+	}
+	a.globalBanSnap.Store(&dynamicBanSnapshot{trie: trie, networks: networks})
 }
 
-// CheckGlobalBan performs a lock-free check whether addr matches an active global ban.
+func preferBan(next, prev banRecord) bool {
+	forever := next.Permanent || next.ExpiresAt <= 0
+	if forever != (prev.Permanent || prev.ExpiresAt <= 0) {
+		return forever
+	}
+	if !forever && next.ExpiresAt != prev.ExpiresAt {
+		return next.ExpiresAt > prev.ExpiresAt
+	}
+	return next.Policy < prev.Policy
+}
+
+// CheckGlobalBan checks the longest active prefix without locking or parsing.
 func (a *App) CheckGlobalBan(addr netip.Addr, now time.Time) (banRecord, bool) {
-	if a == nil {
+	if a == nil || !addr.IsValid() {
 		return banRecord{}, false
 	}
 	snap := a.globalBanSnap.Load()
@@ -346,29 +458,18 @@ func (a *App) CheckGlobalBan(addr netip.Addr, now time.Time) (banRecord, bool) {
 		return banRecord{}, false
 	}
 	addr = addr.Unmap()
-	if !snap.trie.Contains(addr) {
+	rec, ok := snap.trie.Find(addr).(*banRecord)
+	if !ok {
 		return banRecord{}, false
 	}
-	// Fast O(1) lookup for /32 (IPv4) and /64 (IPv6).
-	if addr.Is4() {
-		if rec, ok := snap.exact[netip.PrefixFrom(addr, 32)]; ok && !rec.expiredAt(now) {
-			return rec, true
-		}
-	} else {
-		if rec, ok := snap.exact[netip.PrefixFrom(addr, 64).Masked()]; ok && !rec.expiredAt(now) {
-			return rec, true
-		}
-		if rec, ok := snap.exact[netip.PrefixFrom(addr, 128)]; ok && !rec.expiredAt(now) {
-			return rec, true
-		}
+	if !rec.expiredAt(now) {
+		return *rec, true
 	}
-	// Fallback for arbitrary CIDR lengths (e.g. /24, /48).
-	for _, rec := range snap.records {
-		if rec.expiredAt(now) {
-			continue
-		}
-		if p, err := parsePrefixEntry(rec.Prefix); err == nil && p.Contains(addr) {
-			return rec, true
+	// Ascending prefix length; skip the expired most-specific match.
+	networks := snap.trie.ContainingNetworks(addr)
+	for i := len(networks) - 2; i >= 0; i-- {
+		if rec := snap.networks[networks[i]]; !rec.expiredAt(now) {
+			return *rec, true
 		}
 	}
 	return banRecord{}, false
@@ -378,11 +479,8 @@ func (a *App) CheckGlobalBan(addr netip.Addr, now time.Time) (banRecord, bool) {
 func (a *App) ListAllBans(now time.Time) []banRecord {
 	a.initMaps()
 	seen := make(map[string]banRecord)
+	managers := a.activeManagers()
 	a.banMu.Lock()
-	managers := make([]*usageManager, 0, len(a.managers))
-	for _, m := range a.managers {
-		managers = append(managers, m)
-	}
 	for k, rec := range a.globalBans {
 		if !rec.expiredAt(now) {
 			seen[k] = rec
@@ -438,13 +536,7 @@ func (a *App) AddManualBan(rec banRecord) error {
 	if rec.Scope == banScopeGlobal {
 		a.UpsertGlobalBan(rec)
 	}
-	a.banMu.Lock()
-	managers := make([]*usageManager, 0, len(a.managers))
-	for _, m := range a.managers {
-		managers = append(managers, m)
-	}
-	a.banMu.Unlock()
-	for _, m := range managers {
+	for _, m := range a.activeManagers() {
 		m.upsertBan(rec)
 	}
 	return nil
@@ -459,16 +551,8 @@ func (a *App) DeleteBan(policy, prefix string, clearStrikes bool) (int, error) {
 	}
 	canonical := p.String()
 	a.RemoveGlobalBan(policy, canonical)
-
-	a.banMu.Lock()
-	managers := make([]*usageManager, 0, len(a.managers))
-	for _, m := range a.managers {
-		managers = append(managers, m)
-	}
-	a.banMu.Unlock()
-
 	removed := 0
-	for _, m := range managers {
+	for _, m := range a.activeManagers() {
 		removed += m.removeBan(policy, canonical, clearStrikes)
 	}
 	return removed, nil
@@ -490,7 +574,12 @@ func fallbackApp() *App {
 }
 
 func acquireApp(ctx caddy.Context) *App {
-	if ctx.Context != nil {
+	if ctx.Module() == nil {
+		// Standalone contexts have no config; ctx.App would dereference it.
+		if raw, err := ctx.AppIfConfigured("argus"); err == nil {
+			return raw.(*App)
+		}
+	} else {
 		if raw, err := ctx.App("argus"); err == nil {
 			if app, ok := raw.(*App); ok && app != nil {
 				app.initMaps()
@@ -521,7 +610,18 @@ func (AdminAPI) CaddyModule() caddy.ModuleInfo {
 }
 
 func (api *AdminAPI) Provision(ctx caddy.Context) error {
-	api.app = acquireApp(ctx)
+	// The admin router is provisioned directly on Caddy's root context,
+	// before any HTTP handlers (and without a current module). Load the App
+	// here even if there is no explicit argus app in the JSON config.
+	if ctx.Context == nil {
+		api.app = fallbackApp()
+		return nil
+	}
+	raw, err := ctx.App("argus")
+	if err != nil {
+		return err
+	}
+	api.app = raw.(*App)
 	return nil
 }
 

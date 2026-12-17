@@ -53,6 +53,7 @@ type BandwidthQuotaRotation struct {
 type BandwidthQuota struct {
 	Policy              string                  `json:"policy,omitempty"`
 	StatePath           string                  `json:"state_path"`
+	TrustCaddyClientIP  bool                    `json:"trust_caddy_client_ip,omitempty"`
 	WhitelistFile       string                  `json:"whitelist_file,omitempty"`
 	IPv4Prefix          int                     `json:"ipv4_prefix"`
 	IPv6Prefix          int                     `json:"ipv6_prefix"`
@@ -203,17 +204,12 @@ func (h *BandwidthQuota) UnmarshalCaddyfile(dispenser *caddyfile.Dispenser) erro
 			}
 			h.LogRoll = lr
 		case "redact_sensitive_data":
-			if dispenser.NextArg() {
-				b, err := strconv.ParseBool(dispenser.Val())
-				if err != nil {
-					return dispenser.Errf("invalid redact_sensitive_data value %q: %v", dispenser.Val(), err)
-				}
-				h.RedactSensitiveData = b
-				if dispenser.NextArg() {
-					return dispenser.ArgErr()
-				}
-			} else {
-				h.RedactSensitiveData = true
+			if err := parseBoolFlag(dispenser, &h.RedactSensitiveData); err != nil {
+				return err
+			}
+		case "trust_caddy_client_ip":
+			if err := parseBoolFlag(dispenser, &h.TrustCaddyClientIP); err != nil {
+				return err
 			}
 		default:
 			return dispenser.Errf("unrecognized bandwidth_quota option: %s", dispenser.Val())
@@ -393,7 +389,7 @@ func (h *BandwidthQuota) Provision(context caddy.Context) error {
 	h.registryPath = statePath
 	h.app = acquireApp(context)
 
-	dl, err := newDecisionLogger(h.LogPath, h.LogSeverity, h.LogRoll, h.RedactSensitiveData, h.logger)
+	dl, err := h.app.newDecisionLogger(h.LogPath, h.LogSeverity, h.LogRoll, h.RedactSensitiveData, h.logger)
 	if err != nil {
 		return err
 	}
@@ -434,10 +430,8 @@ func (h *BandwidthQuota) Provision(context caddy.Context) error {
 		_ = h.Cleanup()
 		return err
 	}
-	h.manager = acquireManager(statePath, retention, rotation, h.logger)
-	h.app.RegisterManager(statePath, h.manager)
-
-	h.metrics, err = registerMetrics(context.GetMetricsRegistry(), statePath, h.policyName)
+	h.manager = h.app.AcquireUsageManager(statePath, retention, rotation)
+	h.metrics, err = registerMetrics(context.GetMetricsRegistry(), h.app, statePath, h.policyName)
 	if err != nil {
 		_ = h.Cleanup()
 		return err
@@ -462,11 +456,8 @@ func (h *BandwidthQuota) Provision(context caddy.Context) error {
 // Cleanup releases the shared usage manager, whitelist watcher, and logger.
 func (h *BandwidthQuota) Cleanup() error {
 	var firstErr error
-	if h.manager != nil {
-		if h.app != nil {
-			h.app.UnregisterManager(h.registryPath, h.manager)
-		}
-		releaseManager(h.registryPath, h.manager)
+	if h.manager != nil && h.app != nil {
+		h.app.ReleaseUsageManager(h.registryPath, h.manager)
 		h.manager = nil
 	}
 	if h.app != nil && h.whitelist != nil {
@@ -490,7 +481,7 @@ func (h *BandwidthQuota) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	if request.Method != http.MethodGet || manager == nil {
 		return next.ServeHTTP(writer, request)
 	}
-	address, err := remoteAddress(request.RemoteAddr)
+	address, err := clientAddress(request, h.TrustCaddyClientIP)
 	if err != nil {
 		h.logger.Warn("bandwidth quota skipped request with invalid remote address", zap.String("remote_addr", request.RemoteAddr), zap.Error(err))
 		return next.ServeHTTP(writer, request)

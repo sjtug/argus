@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"go.uber.org/zap"
@@ -294,10 +295,12 @@ func loadRuleFile(path string) ([]Rule, error) {
 
 // ruleSet manages hot-reloaded compiled rules across one or more rule files.
 type ruleSet struct {
-	paths    []string
-	logger   *zap.Logger
-	rules    atomic.Pointer[[]*compiledRule]
-	watchers []*fileWatcher
+	paths        []string
+	logger       *zap.Logger
+	reloadMu     sync.Mutex // any one of the file watchers may trigger a full rebuild
+	reloadErrors atomic.Uint64
+	rules        atomic.Pointer[[]*compiledRule]
+	watchers     []*fileWatcher
 }
 
 func newRuleSet(paths []string, logger *zap.Logger) (*ruleSet, error) {
@@ -315,6 +318,7 @@ func newRuleSet(paths []string, logger *zap.Logger) (*ruleSet, error) {
 		path := p
 		w, err := newFileWatcher(path, logger, func() {
 			if err := rs.reload(); err != nil {
+				rs.reloadErrors.Add(1)
 				rs.logger.Warn("rule file hot-reload failed; keeping previous rules",
 					zap.String("path", path),
 					zap.Error(err),
@@ -331,6 +335,8 @@ func newRuleSet(paths []string, logger *zap.Logger) (*ruleSet, error) {
 }
 
 func (rs *ruleSet) reload() error {
+	rs.reloadMu.Lock()
+	defer rs.reloadMu.Unlock()
 	var compiled []*compiledRule
 	for _, p := range rs.paths {
 		rawRules, err := loadRuleFile(p)
