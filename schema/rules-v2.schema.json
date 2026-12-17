@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sjtug/argus/schema/rules-v2.schema.json",
+  "title": "Argus JSON v2 Rule File",
+  "description": "Normative schema for Argus JSON v2 rule files (version: 2). Unknown properties, null string lists, missing rules arrays, combinators with leaf operators, and set_vars/max_vars key collisions are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "rules"],
+  "properties": {
+    "version": {
+      "const": 2
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "anomaly_threshold": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/rule"
+      }
+    }
+  },
+  "$defs": {
+    "stringList": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        }
+      ]
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["all"],
+          "properties": {
+            "all": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/condition" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["any"],
+          "properties": {
+            "any": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/condition" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["not"],
+          "properties": {
+            "not": { "$ref": "#/$defs/condition" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field"],
+          "properties": {
+            "field": {
+              "type": "string",
+              "pattern": "^(?i:(path|uri|query|method|host|user_agent|ua|referer|headers|client_ip|header\\.[^\\s]+|var\\.[^\\s]+|mmdb\\.[^\\s]+|quota\\.strikes\\.[^\\s]+|quota\\.ratio\\.[^\\s]+))$"
+            },
+            "ignore_case": { "type": "boolean" },
+            "equals": { "$ref": "#/$defs/stringList" },
+            "contains": { "$ref": "#/$defs/stringList" },
+            "prefix": { "$ref": "#/$defs/stringList" },
+            "suffix": { "$ref": "#/$defs/stringList" },
+            "regex": { "$ref": "#/$defs/stringList" },
+            "cidr": { "$ref": "#/$defs/stringList" },
+            "exists": { "type": "boolean" },
+            "gt": { "type": "number" },
+            "gte": { "type": "number" },
+            "lt": { "type": "number" },
+            "lte": { "type": "number" },
+            "eq": { "type": "number" }
+          },
+          "anyOf": [
+            { "required": ["equals"] },
+            { "required": ["contains"] },
+            { "required": ["prefix"] },
+            { "required": ["suffix"] },
+            { "required": ["regex"] },
+            { "required": ["cidr"] },
+            { "required": ["exists"] },
+            { "required": ["gt"] },
+            { "required": ["gte"] },
+            { "required": ["lt"] },
+            { "required": ["lte"] },
+            { "required": ["eq"] }
+          ]
+        }
+      ]
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "when", "action"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "priority": { "type": "integer" },
+        "when": { "$ref": "#/$defs/condition" },
+        "action": {
+          "type": "string",
+          "enum": ["block", "allow", "monitor", "score", "set_var"]
+        },
+        "status": {
+          "type": "integer",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "score": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "set_vars": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "max_vars": {
+          "type": "object",
+          "additionalProperties": { "type": "integer" }
+        },
+        "log": {
+          "type": "string",
+          "enum": ["", "none", "monitor"]
+        }
+      }
+    }
+  }
+}

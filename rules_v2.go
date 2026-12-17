@@ -1,8 +1,10 @@
 package argus
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/netip"
 	"regexp"
@@ -12,7 +14,6 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"github.com/phemmer/go-iptrie"
 )
 
 const (
@@ -52,21 +53,45 @@ type RuleV2 struct {
 	Log         string            `json:"log,omitempty"`
 }
 
-// StringList unmarshals either a single JSON string or an array of JSON strings.
+// StringList unmarshals either a single JSON string or a non-empty array of JSON
+// strings. JSON `null` and empty arrays are explicitly rejected.
 type StringList []string
 
 func (s *StringList) UnmarshalJSON(data []byte) error {
-	var single string
-	if err := json.Unmarshal(data, &single); err == nil {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("expected string or non-empty array of strings, got null")
+	}
+	if trimmed[0] == '"' {
+		var single string
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return fmt.Errorf("expected string: %w", err)
+		}
 		*s = StringList{single}
 		return nil
 	}
-	var list []string
-	if err := json.Unmarshal(data, &list); err != nil {
-		return fmt.Errorf("expected string or array of strings: %w", err)
+	if trimmed[0] == '[' {
+		var rawElems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawElems); err != nil {
+			return fmt.Errorf("expected array of strings: %w", err)
+		}
+		if len(rawElems) == 0 {
+			return fmt.Errorf("string list array must not be empty")
+		}
+		list := make([]string, len(rawElems))
+		for i, elem := range rawElems {
+			et := bytes.TrimSpace(elem)
+			if len(et) == 0 || et[0] != '"' {
+				return fmt.Errorf("string list element %d must be a string", i)
+			}
+			if err := json.Unmarshal(et, &list[i]); err != nil {
+				return fmt.Errorf("string list element %d: %w", i, err)
+			}
+		}
+		*s = StringList(list)
+		return nil
 	}
-	*s = StringList(list)
-	return nil
+	return fmt.Errorf("expected string or non-empty array of strings")
 }
 
 // Condition represents either a boolean combinator (`all`, `any`, `not`) or a
@@ -144,7 +169,7 @@ type compiledCondition struct {
 	prefix     []string
 	suffix     []string
 	regexes    []*regexp.Regexp
-	cidrTrie   *iptrie.Trie
+	cidrTrie   *dualTrie
 	exists     *bool
 	gt         *float64
 	gte        *float64
@@ -154,8 +179,10 @@ type compiledCondition struct {
 }
 
 // quotaSignal holds live repeat-offender strike and rolling-window usage ratios
-// exposed from a BandwidthQuota policy to Argus rules.
+// exposed from a BandwidthQuota policy to Argus rules. Present distinguishes a
+// measured zero on an active non-exempt policy from an absent/exempt signal.
 type quotaSignal struct {
+	Present      bool
 	Strikes      int
 	MaxRatio     float64
 	WindowRatios map[time.Duration]float64
@@ -164,12 +191,12 @@ type quotaSignal struct {
 // ruleEvalContext carries request metadata, MMDB match outputs, and lazy
 // per-request quota signal lookups into rule evaluation.
 type ruleEvalContext struct {
-	req        *http.Request
-	addr       netip.Addr
-	hasAddr    bool
-	now        time.Time
-	mmdbValues map[string][]string
-	app        *App
+	req         *http.Request
+	addr        netip.Addr
+	hasAddr     bool
+	now         time.Time
+	mmdbResults map[string]mmdbMatch
+	app         *App
 
 	quotaCache      map[string]quotaSignal
 	quotaRatioCache map[string]bool
@@ -343,8 +370,7 @@ func compileRuleV2(r RuleV2) (*compiledRule, error) {
 		return nil, fmt.Errorf("rule %q: unsupported log mode %q (expected empty, none, or monitor)", r.ID, r.Log)
 	}
 
-	var quotaPolicies map[string]bool
-	cond, err := compileCondition(r.When, 0, &quotaPolicies)
+	cond, err := compileCondition(r.When, 0)
 	if err != nil {
 		return nil, fmt.Errorf("rule %q: %w", r.ID, err)
 	}
@@ -368,6 +394,9 @@ func compileRuleV2(r RuleV2) (*compiledRule, error) {
 			if k == "" {
 				return nil, fmt.Errorf("rule %q: max_vars key must not be empty", r.ID)
 			}
+			if _, conflict := setVars[k]; conflict {
+				return nil, fmt.Errorf("rule %q: variable %q cannot appear in both set_vars and max_vars", r.ID, k)
+			}
 			maxVars[k] = v
 		}
 	}
@@ -380,17 +409,16 @@ func compileRuleV2(r RuleV2) (*compiledRule, error) {
 			Score:       r.Score,
 			StatusCode:  statusCode,
 		},
-		mode:          action,
-		statusCode:    statusCode,
-		cond:          cond,
-		setVars:       setVars,
-		maxVars:       maxVars,
-		logMonitor:    logMode == "monitor",
-		quotaPolicies: quotaPolicies,
+		mode:       action,
+		statusCode: statusCode,
+		cond:       cond,
+		setVars:    setVars,
+		maxVars:    maxVars,
+		logMonitor: logMode == "monitor",
 	}, nil
 }
 
-func compileCondition(c *Condition, depth int, quotaPolicies *map[string]bool) (*compiledCondition, error) {
+func compileCondition(c *Condition, depth int) (*compiledCondition, error) {
 	if c == nil {
 		return nil, fmt.Errorf("nil condition")
 	}
@@ -402,6 +430,10 @@ func compileCondition(c *Condition, depth int, quotaPolicies *map[string]bool) (
 	hasAny := len(c.Any) > 0
 	hasNot := c.Not != nil
 	hasField := strings.TrimSpace(c.Field) != ""
+	hasLeafOp := c.IgnoreCase ||
+		len(c.Equals) > 0 || len(c.Contains) > 0 || len(c.Prefix) > 0 ||
+		len(c.Suffix) > 0 || len(c.Regex) > 0 || len(c.CIDR) > 0 ||
+		c.Exists != nil || c.GT != nil || c.GTE != nil || c.LT != nil || c.LTE != nil || c.EQ != nil
 
 	kinds := 0
 	if hasAll {
@@ -419,11 +451,14 @@ func compileCondition(c *Condition, depth int, quotaPolicies *map[string]bool) (
 	if kinds != 1 {
 		return nil, fmt.Errorf("condition must specify exactly one of all, any, not, or field")
 	}
+	if !hasField && hasLeafOp {
+		return nil, fmt.Errorf("boolean combinator (all/any/not) must not carry leaf operators")
+	}
 
 	if hasAll {
 		children := make([]*compiledCondition, 0, len(c.All))
 		for _, sub := range c.All {
-			cc, err := compileCondition(sub, depth+1, quotaPolicies)
+			cc, err := compileCondition(sub, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -434,7 +469,7 @@ func compileCondition(c *Condition, depth int, quotaPolicies *map[string]bool) (
 	if hasAny {
 		children := make([]*compiledCondition, 0, len(c.Any))
 		for _, sub := range c.Any {
-			cc, err := compileCondition(sub, depth+1, quotaPolicies)
+			cc, err := compileCondition(sub, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -443,7 +478,7 @@ func compileCondition(c *Condition, depth int, quotaPolicies *map[string]bool) (
 		return &compiledCondition{kind: condAny, children: children}, nil
 	}
 	if hasNot {
-		child, err := compileCondition(c.Not, depth+1, quotaPolicies)
+		child, err := compileCondition(c.Not, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -453,16 +488,6 @@ func compileCondition(c *Condition, depth int, quotaPolicies *map[string]bool) (
 	sel, err := parseFieldSelector(c.Field)
 	if err != nil {
 		return nil, err
-	}
-	if sel.kind == fieldQuotaStrikes || sel.kind == fieldQuotaRatio || sel.kind == fieldQuotaWindowRatio {
-		if *quotaPolicies == nil {
-			*quotaPolicies = make(map[string]bool)
-		}
-		if sel.needsQuotaRat {
-			(*quotaPolicies)[sel.name] = true
-		} else if _, exists := (*quotaPolicies)[sel.name]; !exists {
-			(*quotaPolicies)[sel.name] = false
-		}
 	}
 
 	hasStringOp := len(c.Equals) > 0 || len(c.Contains) > 0 || len(c.Prefix) > 0 || len(c.Suffix) > 0 || len(c.Regex) > 0
@@ -565,6 +590,12 @@ func (cc *compiledCondition) evalLeaf(ctx *ruleEvalContext) bool {
 	if cc.sel.isNumeric {
 		val, present := cc.extractNumber(ctx)
 		if cc.exists != nil && present != *cc.exists {
+			return false
+		}
+		hasNumCmp := cc.gt != nil || cc.gte != nil || cc.lt != nil || cc.lte != nil || cc.eq != nil
+		if hasNumCmp && !present {
+			// 3-valued Option semantics: numeric comparisons on an Absent signal
+			// (unregistered policy, missing window, or whitelisted client) never match.
 			return false
 		}
 		if cc.gt != nil && !(val > *cc.gt) {
@@ -677,17 +708,20 @@ func anyStringMatches(vals []string, ignoreCase bool, fn func(string) bool) bool
 
 func (cc *compiledCondition) extractNumber(ctx *ruleEvalContext) (float64, bool) {
 	sig := ctx.quotaSignalFor(cc.sel.name, cc.sel.needsQuotaRat)
+	if !sig.Present {
+		return 0, false
+	}
 	switch cc.sel.kind {
 	case fieldQuotaStrikes:
-		return float64(sig.Strikes), sig.Strikes > 0
+		return float64(sig.Strikes), true
 	case fieldQuotaRatio:
-		return sig.MaxRatio, sig.MaxRatio > 0
+		return sig.MaxRatio, len(sig.WindowRatios) > 0
 	case fieldQuotaWindowRatio:
 		if sig.WindowRatios == nil {
 			return 0, false
 		}
 		v, ok := sig.WindowRatios[cc.sel.window]
-		return v, ok && v > 0
+		return v, ok
 	default:
 		return 0, false
 	}
@@ -765,13 +799,21 @@ func (cc *compiledCondition) extractStrings(ctx *ruleEvalContext) ([]string, boo
 		}
 		return []string{ctx.addr.String()}, true
 	case fieldMMDBValues:
-		if ctx.mmdbValues == nil {
+		if ctx.mmdbResults == nil {
 			return nil, false
 		}
-		vals := ctx.mmdbValues[cc.sel.name]
-		return vals, len(vals) > 0
+		res, ok := ctx.mmdbResults[cc.sel.name]
+		if !ok || !res.Matched {
+			return nil, false
+		}
+		return res.Values, len(res.Values) > 0
 	case fieldMMDBMatched:
-		matched := ctx.mmdbValues != nil && len(ctx.mmdbValues[cc.sel.name]) > 0
+		matched := false
+		if ctx.mmdbResults != nil {
+			if res, ok := ctx.mmdbResults[cc.sel.name]; ok {
+				matched = res.Matched
+			}
+		}
 		return []string{strconv.FormatBool(matched)}, matched
 	default:
 		return nil, false
@@ -781,32 +823,71 @@ func (cc *compiledCondition) extractStrings(ctx *ruleEvalContext) ([]string, boo
 // applyMaxVar sets key to max(existing, val) as a decimal string in Caddy vars,
 // so multiple escalating rules compose monotonically (e.g. challenge difficulty or risk tier).
 func applyMaxVar(r *http.Request, key string, val int) int {
-	best := val
+	best := int64(val)
 	if existing := caddyhttp.GetVar(r.Context(), key); existing != nil {
 		if prev, ok := parseVarInt(existing); ok && prev > best {
 			best = prev
 		}
 	}
-	caddyhttp.SetVar(r.Context(), key, strconv.Itoa(best))
-	return best
+	if best > math.MaxInt {
+		best = math.MaxInt
+	}
+	if best < math.MinInt {
+		best = math.MinInt
+	}
+	caddyhttp.SetVar(r.Context(), key, strconv.FormatInt(best, 10))
+	return int(best)
 }
 
-func parseVarInt(v any) (int, bool) {
+// parseVarInt parses an exact int64 value across supported Go/JSON types,
+// rejecting NaN, Inf, fractional floats, and out-of-int64 overflows uniformly.
+func parseVarInt(v any) (int64, bool) {
 	switch x := v.(type) {
 	case int:
-		return x, true
-	case int64:
-		return int(x), true
+		return int64(x), true
+	case int8:
+		return int64(x), true
+	case int16:
+		return int64(x), true
 	case int32:
-		return int(x), true
+		return int64(x), true
+	case int64:
+		return x, true
 	case uint:
-		return int(x), true
+		if uint64(x) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(x), true
+	case uint8:
+		return int64(x), true
+	case uint16:
+		return int64(x), true
+	case uint32:
+		return int64(x), true
 	case uint64:
-		return int(x), true
+		if x > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(x), true
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < -9007199254740992 || f > 9007199254740992 {
+			return 0, false
+		}
+		return int64(f), true
 	case float64:
-		return int(x), true
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x < -9007199254740992 || x > 9007199254740992 {
+			return 0, false
+		}
+		return int64(x), true
+	case json.Number:
+		n, err := strconv.ParseInt(strings.TrimSpace(x.String()), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
 	case string:
-		n, err := strconv.Atoi(strings.TrimSpace(x))
+		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
 		if err != nil {
 			return 0, false
 		}

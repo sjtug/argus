@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -48,6 +49,25 @@ type BandwidthQuotaRotation struct {
 	Compression string         `json:"compression,omitempty"`
 }
 
+// quotaRuntime is an immutable provisioned snapshot read lock-free by ServeHTTP
+// so concurrent Cleanup() during Caddy reloads never races in-flight downloads.
+type quotaRuntime struct {
+	app          *App
+	policyName   string
+	manager      *usageManager
+	windows      []quotaWindow
+	strikePolicy strikePolicy
+	whitelist    *ipSet
+	logger       *zap.Logger
+	decisions    *decisionLogger
+	metrics      quotaMetrics
+	ipv4Prefix   int
+	ipv6Prefix   int
+
+	logMu         sync.Mutex
+	lastBlockLogs map[string]time.Time
+}
+
 // BandwidthQuota enforces rolling downloaded-byte quotas for repository requests
 // and optionally auto-bans repeat offenders via StrikeBan.
 type BandwidthQuota struct {
@@ -65,20 +85,19 @@ type BandwidthQuota struct {
 	LogRoll             LogRollConfig           `json:"log_roll,omitempty"`
 	RedactSensitiveData bool                    `json:"redact_sensitive_data,omitempty"`
 
-	app           *App
-	policyName    string
-	manager       *usageManager
-	policyView    *quotaPolicyView
-	windows       []quotaWindow
-	strikePolicy  strikePolicy
-	whitelist     *ipSet
-	whitelistKey  string
-	logger        *zap.Logger
-	decisions     *decisionLogger
-	metrics       quotaMetrics
-	registryPath  string
-	logMu         sync.Mutex
-	lastBlockLogs map[string]time.Time
+	app          *App
+	policyName   string
+	manager      *usageManager
+	policyView   *quotaPolicyView
+	windows      []quotaWindow
+	strikePolicy strikePolicy
+	whitelist    *ipSet
+	whitelistKey string
+	logger       *zap.Logger
+	decisions    *decisionLogger
+	metrics      quotaMetrics
+	registryPath string
+	rt           atomic.Pointer[quotaRuntime]
 }
 
 var (
@@ -431,7 +450,11 @@ func (h *BandwidthQuota) Provision(context caddy.Context) error {
 		_ = h.Cleanup()
 		return err
 	}
-	h.manager = h.app.AcquireUsageManager(statePath, retention, rotation)
+	h.manager, err = h.app.AcquireUsageManager(statePath, retention, rotation)
+	if err != nil {
+		_ = h.Cleanup()
+		return err
+	}
 	h.policyView = &quotaPolicyView{
 		policy:       h.policyName,
 		ipv4Prefix:   h.IPv4Prefix,
@@ -441,13 +464,30 @@ func (h *BandwidthQuota) Provision(context caddy.Context) error {
 		whitelist:    h.whitelist,
 		manager:      h.manager,
 	}
-	h.app.RegisterPolicyView(h.policyView)
+	if err := h.app.RegisterPolicyView(h.policyView); err != nil {
+		h.policyView = nil
+		_ = h.Cleanup()
+		return err
+	}
 	h.metrics, err = registerMetrics(context.GetMetricsRegistry(), h.app, statePath, h.policyName)
 	if err != nil {
 		_ = h.Cleanup()
 		return err
 	}
-	h.lastBlockLogs = make(map[string]time.Time)
+	h.rt.Store(&quotaRuntime{
+		app:           h.app,
+		policyName:    h.policyName,
+		manager:       h.manager,
+		windows:       append([]quotaWindow(nil), h.windows...),
+		strikePolicy:  h.strikePolicy,
+		whitelist:     h.whitelist,
+		logger:        h.logger,
+		decisions:     h.decisions,
+		metrics:       h.metrics,
+		ipv4Prefix:    h.IPv4Prefix,
+		ipv6Prefix:    h.IPv6Prefix,
+		lastBlockLogs: make(map[string]time.Time),
+	})
 	h.logger.Info(
 		"bandwidth quota enabled",
 		zap.String("policy", h.policyName),
@@ -489,30 +529,68 @@ func (h *BandwidthQuota) Cleanup() error {
 	return firstErr
 }
 
+func (h *BandwidthQuota) runtime() *quotaRuntime {
+	if rt := h.rt.Load(); rt != nil {
+		return rt
+	}
+	if h.manager == nil {
+		return nil
+	}
+	logger := h.logger
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	rt := &quotaRuntime{
+		app:           h.app,
+		policyName:    normalizePolicyName(h.policyName),
+		manager:       h.manager,
+		windows:       append([]quotaWindow(nil), h.windows...),
+		strikePolicy:  h.strikePolicy,
+		whitelist:     h.whitelist,
+		logger:        logger,
+		decisions:     h.decisions,
+		metrics:       h.metrics,
+		ipv4Prefix:    h.IPv4Prefix,
+		ipv6Prefix:    h.IPv6Prefix,
+		lastBlockLogs: make(map[string]time.Time),
+	}
+	if h.rt.CompareAndSwap(nil, rt) {
+		return rt
+	}
+	return h.rt.Load()
+}
+
 // ServeHTTP enforces active bans and rolling quotas before forwarding and
 // accounts successful response bytes as they stream.
 func (h *BandwidthQuota) ServeHTTP(writer http.ResponseWriter, request *http.Request, next caddyhttp.Handler) error {
-	manager := h.manager
-	if request.Method != http.MethodGet || manager == nil {
+	rt := h.runtime()
+	if request.Method != http.MethodGet || rt == nil || rt.manager == nil {
 		return next.ServeHTTP(writer, request)
 	}
+	if rt.app != nil {
+		if !rt.app.retain() {
+			return next.ServeHTTP(writer, request)
+		}
+		defer func() { _ = rt.app.release() }()
+	}
+	manager := rt.manager
 	address, err := clientAddress(request, h.TrustCaddyClientIP)
 	if err != nil {
-		h.logger.Warn("bandwidth quota skipped request with invalid remote address", zap.String("remote_addr", request.RemoteAddr), zap.Error(err))
+		rt.logger.Warn("bandwidth quota skipped request with invalid remote address", zap.String("remote_addr", request.RemoteAddr), zap.Error(err))
 		return next.ServeHTTP(writer, request)
 	}
-	if h.whitelist.Contains(address) {
+	if rt.whitelist.Contains(address) {
 		return next.ServeHTTP(writer, request)
 	}
 
-	prefix := h.clientPrefix(address)
+	prefix := rt.clientPrefix(address)
 	prefixKey := prefix.String()
-	usageKey := policyUsagePrefix(h.policyName, prefixKey)
+	usageKey := policyUsagePrefix(rt.policyName, prefixKey)
 	clientIP := address.String()
 
 	// 1. Enforce any active policy ban immediately (including across restarts).
-	if ban, banned := manager.checkBan(h.policyName, prefixKey); banned {
-		status := h.strikePolicy.statusCode
+	if ban, banned := manager.checkBan(rt.policyName, prefixKey); banned {
+		status := rt.strikePolicy.statusCode
 		if status == 0 {
 			status = http.StatusForbidden
 		}
@@ -520,65 +598,65 @@ func (h *BandwidthQuota) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		writer.WriteHeader(status)
 		_, _ = io.WriteString(writer, "access banned due to repeated download quota violations\n")
-		h.metrics.blocked.Inc()
-		if h.metrics.policyBlocked != nil {
-			h.metrics.policyBlocked.WithLabelValues(h.policyName, "strike_ban").Inc()
+		rt.metrics.blocked.Inc()
+		if rt.metrics.policyBlocked != nil {
+			rt.metrics.policyBlocked.WithLabelValues(rt.policyName, "strike_ban").Inc()
 		}
-		h.logBanBlock(request, clientIP, ban, status)
+		rt.logBanBlock(request, clientIP, ban, status)
 		return nil
 	}
 
 	// 2. Enforce rolling download-byte windows and evaluate strike-ladder bans.
-	violations := manager.check(usageKey, h.windows)
+	violations := manager.check(usageKey, rt.windows)
 	if len(violations) > 0 {
-		if h.strikePolicy.matchesViolations(violations) {
-			outcome := manager.recordStrike(h.policyName, prefixKey, h.strikePolicy, request.UserAgent())
+		if rt.strikePolicy.matchesViolations(violations) {
+			outcome := manager.recordStrike(rt.policyName, prefixKey, rt.strikePolicy, request.UserAgent())
 			if outcome.StrikeRecorded {
-				if h.metrics.strikes != nil {
-					h.metrics.strikes.WithLabelValues(h.policyName).Inc()
+				if rt.metrics.strikes != nil {
+					rt.metrics.strikes.WithLabelValues(rt.policyName).Inc()
 				}
-				h.decisions.Log(request, securityEvent{
+				rt.decisions.Log(request, securityEvent{
 					Level:     zapcore.WarnLevel,
 					Msg:       "bandwidth quota strike recorded",
 					Component: "bandwidth_quota",
 					Action:    "strike",
-					RuleID:    "quota_strike:" + h.policyName,
+					RuleID:    "quota_strike:" + rt.policyName,
 					Reason:    "quota_strike",
 					ClientIP:  clientIP,
 					Status:    http.StatusTooManyRequests,
 					Extra: []zap.Field{
-						zap.String("policy", h.policyName),
+						zap.String("policy", rt.policyName),
 						zap.String("client_prefix", prefixKey),
 						zap.Int("strike_count", outcome.StrikeCount),
-						zap.Int("strike_threshold", h.strikePolicy.threshold),
+						zap.Int("strike_threshold", rt.strikePolicy.threshold),
 					},
 				})
 			}
 			if outcome.BannedNow {
-				if h.metrics.bans != nil {
-					h.metrics.bans.WithLabelValues(h.policyName, outcome.Ban.Scope).Inc()
+				if rt.metrics.bans != nil {
+					rt.metrics.bans.WithLabelValues(rt.policyName, outcome.Ban.Scope).Inc()
 				}
-				if outcome.Ban.Scope == banScopeGlobal && h.app != nil {
-					h.app.UpsertGlobalBan(outcome.Ban)
+				if outcome.Ban.Scope == banScopeGlobal && rt.app != nil {
+					rt.app.UpsertGlobalBan(outcome.Ban)
 				}
-				h.decisions.Log(request, securityEvent{
+				rt.decisions.Log(request, securityEvent{
 					Level:     zapcore.WarnLevel,
 					Msg:       "client prefix banned due to repeated bandwidth quota violations",
 					Component: "bandwidth_quota",
 					Action:    "ban",
-					RuleID:    "quota_ban:" + h.policyName,
+					RuleID:    "quota_ban:" + rt.policyName,
 					Reason:    outcome.Ban.Reason,
 					ClientIP:  clientIP,
-					Status:    h.strikePolicy.statusCode,
+					Status:    rt.strikePolicy.statusCode,
 					Extra:     logBanFields(outcome.Ban),
 				})
 				writer.Header().Set("Cache-Control", "private, no-store")
 				writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				writer.WriteHeader(h.strikePolicy.statusCode)
+				writer.WriteHeader(rt.strikePolicy.statusCode)
 				_, _ = io.WriteString(writer, "access banned due to repeated download quota violations\n")
-				h.metrics.blocked.Inc()
-				if h.metrics.policyBlocked != nil {
-					h.metrics.policyBlocked.WithLabelValues(h.policyName, "strike_ban").Inc()
+				rt.metrics.blocked.Inc()
+				if rt.metrics.policyBlocked != nil {
+					rt.metrics.policyBlocked.WithLabelValues(rt.policyName, "strike_ban").Inc()
 				}
 				return nil
 			}
@@ -590,11 +668,11 @@ func (h *BandwidthQuota) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		writer.Header().Set("Retry-After", strconv.FormatInt(int64(retry/time.Second), 10))
 		writer.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(writer, "download quota exceeded; retry later\n")
-		h.metrics.blocked.Inc()
-		if h.metrics.policyBlocked != nil {
-			h.metrics.policyBlocked.WithLabelValues(h.policyName, "quota_exceeded").Inc()
+		rt.metrics.blocked.Inc()
+		if rt.metrics.policyBlocked != nil {
+			rt.metrics.policyBlocked.WithLabelValues(rt.policyName, "quota_exceeded").Inc()
 		}
-		h.logBlock(request, clientIP, prefixKey, violations, retry)
+		rt.logBlock(request, clientIP, prefixKey, violations, retry)
 		return nil
 	}
 
@@ -602,9 +680,9 @@ func (h *BandwidthQuota) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: writer},
 		record: func(bytes uint64) {
 			manager.record(usageKey, bytes)
-			h.metrics.countedBytes.Add(float64(bytes))
-			if h.metrics.policyCountedBytes != nil {
-				h.metrics.policyCountedBytes.WithLabelValues(h.policyName).Add(float64(bytes))
+			rt.metrics.countedBytes.Add(float64(bytes))
+			if rt.metrics.policyCountedBytes != nil {
+				rt.metrics.policyCountedBytes.WithLabelValues(rt.policyName).Add(float64(bytes))
 			}
 		},
 	}
@@ -622,23 +700,44 @@ func (h *BandwidthQuota) clientPrefix(address netip.Addr) netip.Prefix {
 	return netip.PrefixFrom(address, bits).Masked()
 }
 
-func (h *BandwidthQuota) shouldLog(key string) bool {
+func (rt *quotaRuntime) clientPrefix(address netip.Addr) netip.Prefix {
+	address = address.Unmap()
+	bits := rt.ipv6Prefix
+	if address.Is4() {
+		bits = rt.ipv4Prefix
+	}
+	return netip.PrefixFrom(address, bits).Masked()
+}
+
+const maxLastBlockLogs = 4096
+
+func (rt *quotaRuntime) shouldLog(key string) bool {
 	now := time.Now()
-	h.logMu.Lock()
-	defer h.logMu.Unlock()
-	if now.Sub(h.lastBlockLogs[key]) < time.Minute {
+	rt.logMu.Lock()
+	defer rt.logMu.Unlock()
+	if now.Sub(rt.lastBlockLogs[key]) < time.Minute {
 		return false
 	}
-	h.lastBlockLogs[key] = now
+	if len(rt.lastBlockLogs) >= maxLastBlockLogs {
+		for k, ts := range rt.lastBlockLogs {
+			if now.Sub(ts) >= time.Minute {
+				delete(rt.lastBlockLogs, k)
+			}
+		}
+		if len(rt.lastBlockLogs) >= maxLastBlockLogs {
+			clear(rt.lastBlockLogs)
+		}
+	}
+	rt.lastBlockLogs[key] = now
 	return true
 }
 
-func (h *BandwidthQuota) logBlock(r *http.Request, clientIP, prefix string, violations []violation, retry time.Duration) {
-	if !h.shouldLog("quota:" + prefix) {
+func (rt *quotaRuntime) logBlock(r *http.Request, clientIP, prefix string, violations []violation, retry time.Duration) {
+	if !rt.shouldLog("quota:" + prefix) {
 		return
 	}
 	extra := []zap.Field{
-		zap.String("policy", h.policyName),
+		zap.String("policy", rt.policyName),
 		zap.String("client_prefix", prefix),
 		zap.Duration("retry_after", retry),
 	}
@@ -650,12 +749,12 @@ func (h *BandwidthQuota) logBlock(r *http.Request, clientIP, prefix string, viol
 			zap.Uint64("limit_bytes_"+field, item.window.limit),
 		)
 	}
-	h.decisions.Log(r, securityEvent{
+	rt.decisions.Log(r, securityEvent{
 		Level:     zapcore.WarnLevel,
 		Msg:       "repository download quota exceeded",
 		Component: "bandwidth_quota",
 		Action:    "throttle",
-		RuleID:    "quota:" + h.policyName,
+		RuleID:    "quota:" + rt.policyName,
 		Reason:    "quota_exceeded",
 		ClientIP:  clientIP,
 		Status:    http.StatusTooManyRequests,
@@ -663,11 +762,11 @@ func (h *BandwidthQuota) logBlock(r *http.Request, clientIP, prefix string, viol
 	})
 }
 
-func (h *BandwidthQuota) logBanBlock(r *http.Request, clientIP string, ban banRecord, status int) {
-	if !h.shouldLog("ban:" + ban.Prefix) {
+func (rt *quotaRuntime) logBanBlock(r *http.Request, clientIP string, ban banRecord, status int) {
+	if !rt.shouldLog("ban:" + ban.Prefix) {
 		return
 	}
-	h.decisions.Log(r, securityEvent{
+	rt.decisions.Log(r, securityEvent{
 		Level:     zapcore.WarnLevel,
 		Msg:       "request blocked by active bandwidth quota ban",
 		Component: "bandwidth_quota",
@@ -724,11 +823,33 @@ func (writer *accountingResponseWriter) ReadFrom(source io.Reader) (int64, error
 	if !writer.wroteHeader {
 		writer.WriteHeader(http.StatusOK)
 	}
+	// Unwrap an incoming *io.LimitedReader (e.g. from http.ServeContent -> io.CopyN)
+	// so net/sendfile.go sees at most ONE LimitedReader around *os.File and preserves
+	// kernel sendfile(2) zero-copy while we still account in bounded chunks.
+	var outerLimit *io.LimitedReader
+	underlying := source
+	if lr, ok := source.(*io.LimitedReader); ok {
+		outerLimit = lr
+		underlying = lr.R
+	}
+
 	var total int64
 	for {
-		limited := &io.LimitedReader{R: source, N: accountingChunkSize}
+		chunk := int64(accountingChunkSize)
+		if outerLimit != nil {
+			if outerLimit.N <= 0 {
+				return total, nil
+			}
+			if outerLimit.N < chunk {
+				chunk = outerLimit.N
+			}
+		}
+		limited := &io.LimitedReader{R: underlying, N: chunk}
 		written, err := writer.ResponseWriterWrapper.ReadFrom(limited)
 		total += written
+		if outerLimit != nil {
+			outerLimit.N -= written
+		}
 		writer.account(int(written))
 		if err != nil {
 			return total, err

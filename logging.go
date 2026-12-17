@@ -94,7 +94,6 @@ func (a *App) AcquireLogWriter(path string, roll LogRollConfig) (*logWriter, err
 		rollEnabled := !roll.Disabled
 		fw := logging.FileWriter{
 			Filename:        path,
-			Mode:            0o644,
 			Roll:            &rollEnabled,
 			RollSizeMB:      roll.SizeMB,
 			RollKeep:        roll.Keep,
@@ -130,6 +129,20 @@ func (a *App) ReleaseLogWriter(sink *logWriter) error {
 	return nil
 }
 
+func newDecisionJSONLogger(sink io.Writer, level zapcore.Level) *zap.Logger {
+	encCfg := zap.NewProductionEncoderConfig()
+	encCfg.TimeKey = "ts"
+	encCfg.EncodeTime = zapcore.EpochTimeEncoder
+	encCfg.LevelKey = "level"
+	encCfg.EncodeLevel = zapcore.LowercaseLevelEncoder
+	encCfg.MessageKey = "msg"
+	return zap.New(zapcore.NewCore(
+		zapcore.NewJSONEncoder(encCfg),
+		zapcore.AddSync(sink),
+		level,
+	))
+}
+
 func (a *App) newDecisionLogger(path, severity string, roll LogRollConfig, redact bool, fallback *zap.Logger) (*decisionLogger, error) {
 	if fallback == nil {
 		fallback = zap.NewNop()
@@ -141,20 +154,8 @@ func (a *App) newDecisionLogger(path, severity string, roll LogRollConfig, redac
 	if err != nil {
 		return nil, err
 	}
-	encCfg := zap.NewProductionEncoderConfig()
-	encCfg.TimeKey = "ts"
-	encCfg.EncodeTime = zapcore.EpochTimeEncoder
-	encCfg.LevelKey = "level"
-	encCfg.EncodeLevel = zapcore.LowercaseLevelEncoder
-	encCfg.MessageKey = "msg"
-
-	core := zapcore.NewCore(
-		zapcore.NewJSONEncoder(encCfg),
-		zapcore.AddSync(sink),
-		parseZapLevel(severity),
-	)
 	return &decisionLogger{
-		logger: zap.New(core),
+		logger: newDecisionJSONLogger(sink, parseZapLevel(severity)),
 		app:    a,
 		sink:   sink,
 		redact: redact,
@@ -191,14 +192,8 @@ func (a *App) logAdminAudit(r *http.Request, ev securityEvent) {
 	a.mu.Unlock()
 
 	if sink != nil {
-		encCfg := zap.NewProductionEncoderConfig()
-		encCfg.TimeKey = "ts"
-		encCfg.EncodeTime = zapcore.EpochTimeEncoder
-		encCfg.LevelKey = "level"
-		encCfg.EncodeLevel = zapcore.LowercaseLevelEncoder
-		encCfg.MessageKey = "msg"
 		dl := &decisionLogger{
-			logger: zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(encCfg), zapcore.AddSync(sink), zapcore.InfoLevel)),
+			logger: newDecisionJSONLogger(sink, zapcore.InfoLevel),
 			redact: true,
 		}
 		dl.Log(r, ev)
@@ -263,6 +258,11 @@ func (dl *decisionLogger) Log(r *http.Request, ev securityEvent) {
 func requestIDFromContext(r *http.Request) string {
 	if r == nil {
 		return ""
+	}
+	if repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok && repl != nil {
+		if s, ok := repl.GetString("http.request.uuid"); ok && s != "" {
+			return s
+		}
 	}
 	if v := caddyhttp.GetVar(r.Context(), "http.request.uuid"); v != nil {
 		if s, ok := v.(string); ok {

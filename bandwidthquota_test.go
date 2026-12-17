@@ -205,14 +205,13 @@ func testUsageManager(now time.Time) *usageManager {
 
 func testHandler(manager *usageManager, windows []quotaWindow) *BandwidthQuota {
 	return &BandwidthQuota{
-		policyName:    defaultPolicyName,
-		IPv4Prefix:    24,
-		IPv6Prefix:    64,
-		manager:       manager,
-		windows:       windows,
-		logger:        zap.NewNop(),
-		decisions:     &decisionLogger{logger: zap.NewNop()},
-		lastBlockLogs: make(map[string]time.Time),
+		policyName: defaultPolicyName,
+		IPv4Prefix: 24,
+		IPv6Prefix: 64,
+		manager:    manager,
+		windows:    windows,
+		logger:     zap.NewNop(),
+		decisions:  &decisionLogger{logger: zap.NewNop()},
 		metrics: quotaMetrics{
 			countedBytes: prometheus.NewCounter(prometheus.CounterOpts{Name: "test_counted_bytes_total"}),
 			blocked:      prometheus.NewCounter(prometheus.CounterOpts{Name: "test_blocked_requests_total"}),

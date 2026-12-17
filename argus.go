@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -21,6 +22,23 @@ func init() {
 	caddy.RegisterModule(new(Argus))
 	httpcaddyfile.RegisterHandlerDirective("argus", parseArgusCaddyfile)
 	httpcaddyfile.RegisterDirectiveOrder("argus", httpcaddyfile.Before, "redir")
+}
+
+// argusRuntime is an immutable provisioned snapshot read lock-free by ServeHTTP
+// so concurrent Cleanup() during Caddy reloads never races in-flight requests.
+type argusRuntime struct {
+	app               *App
+	logger            *zap.Logger
+	decisions         *decisionLogger
+	metrics           argusMetrics
+	ipBlacklist       *ipSet
+	ipWhitelist       *ipSet
+	dnsBlacklist      *dnsSet
+	mmdbHandlers      []activeMMDB
+	rules             *ruleSet
+	enforceGlobalBans bool
+	anomalyThreshold  int
+	now               func() time.Time
 }
 
 // Argus is a lean, request-only Caddy HTTP security middleware. It never buffers
@@ -59,6 +77,7 @@ type Argus struct {
 	rulesKey          string
 	enforceGlobalBans bool
 	now               func() time.Time
+	rt                atomic.Pointer[argusRuntime]
 }
 
 type activeMMDB struct {
@@ -419,9 +438,8 @@ func (m *Argus) Provision(ctx caddy.Context) error {
 	if err := m.Validate(); err != nil {
 		return err
 	}
-	if m.AnomalyThreshold == 0 {
-		m.AnomalyThreshold = 10
-	}
+	// Leave AnomalyThreshold == 0 unset so rule-file defaults.anomaly_threshold
+	// can take effect before falling back to defaultAnomalyThreshold (10).
 	m.enforceGlobalBans = m.UseDynamicBans == nil || *m.UseDynamicBans
 	m.app = acquireApp(ctx)
 
@@ -496,6 +514,21 @@ func (m *Argus) Provision(ctx caddy.Context) error {
 		m.rulesKey = key
 	}
 
+	m.rt.Store(&argusRuntime{
+		app:               m.app,
+		logger:            m.logger,
+		decisions:         m.decisions,
+		metrics:           m.metrics,
+		ipBlacklist:       m.ipBlacklist,
+		ipWhitelist:       m.ipWhitelist,
+		dnsBlacklist:      m.dnsBlacklist,
+		mmdbHandlers:      append([]activeMMDB(nil), m.mmdbHandlers...),
+		rules:             m.rules,
+		enforceGlobalBans: m.enforceGlobalBans,
+		anomalyThreshold:  m.AnomalyThreshold,
+		now:               m.now,
+	})
+
 	m.logger.Info("Argus handler provisioned",
 		zap.Int("rules", m.rules.Count()),
 		zap.Int64("ip_blacklist_entries", m.ipBlacklist.Count()),
@@ -545,27 +578,70 @@ func (m *Argus) Cleanup() error {
 	return firstErr
 }
 
+func (m *Argus) runtime() *argusRuntime {
+	if rt := m.rt.Load(); rt != nil {
+		return rt
+	}
+	logger := m.logger
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	nowFn := m.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	rt := &argusRuntime{
+		app:               m.app,
+		logger:            logger,
+		decisions:         m.decisions,
+		metrics:           m.metrics,
+		ipBlacklist:       m.ipBlacklist,
+		ipWhitelist:       m.ipWhitelist,
+		dnsBlacklist:      m.dnsBlacklist,
+		mmdbHandlers:      append([]activeMMDB(nil), m.mmdbHandlers...),
+		rules:             m.rules,
+		enforceGlobalBans: m.enforceGlobalBans,
+		anomalyThreshold:  m.AnomalyThreshold,
+		now:               nowFn,
+	}
+	if m.rt.CompareAndSwap(nil, rt) {
+		return rt
+	}
+	return m.rt.Load()
+}
+
 // ServeHTTP inspects request metadata only and passes the original
 // http.ResponseWriter untouched to `next` when allowed (preserving sendfile).
 func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	rt := m.runtime()
+	if rt == nil {
+		return next.ServeHTTP(w, r)
+	}
+	if rt.app != nil {
+		if !rt.app.retain() {
+			return next.ServeHTTP(w, r)
+		}
+		defer func() { _ = rt.app.release() }()
+	}
+
 	addr, addrErr := clientAddress(r, m.TrustCaddyClientIP)
 	clientIP := ""
 	if addrErr == nil {
 		clientIP = addr.String()
 	}
 
-	whitelisted := addrErr == nil && m.ipWhitelist.Contains(addr)
+	whitelisted := addrErr == nil && rt.ipWhitelist.Contains(addr)
 	if whitelisted && !m.EnforceRulesForWhitelist {
 		return next.ServeHTTP(w, r)
 	}
 
-	now := m.now()
-	var mmdbValues map[string][]string
+	now := rt.now()
+	var mmdbResults map[string]mmdbMatch
 
 	if !whitelisted && addrErr == nil {
 		// 1. Static IP/CIDR blacklist.
-		if m.ipBlacklist.Contains(addr) {
-			return m.reject(w, r, http.StatusForbidden, "Forbidden\n", securityEvent{
+		if rt.ipBlacklist.Contains(addr) {
+			return rt.reject(w, r, http.StatusForbidden, "Forbidden\n", securityEvent{
 				Level:     zapcore.WarnLevel,
 				Msg:       "request blocked by IP blacklist",
 				Component: "argus",
@@ -578,20 +654,21 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		}
 
 		// 2. Shared dynamic global strike bans (issued by bandwidth_quota or Admin API).
-		if m.enforceGlobalBans && m.app != nil {
-			if ban, ok := m.app.CheckGlobalBan(addr, now); ok {
-				return m.reject(w, r, http.StatusForbidden, "Forbidden\n", securityEvent{
-					Level:     zapcore.WarnLevel,
-					Msg:       "request blocked by dynamic repeat-offender ban",
-					Component: "argus",
-					Action:    "block",
-					RuleID:    "quota_global_ban:" + ban.Policy,
-					Reason:    ban.Reason,
-					ClientIP:  clientIP,
-					Status:    http.StatusForbidden,
+		if rt.enforceGlobalBans && rt.app != nil {
+			if ban, ok := rt.app.CheckGlobalBan(addr, now); ok {
+				return rt.reject(w, r, http.StatusForbidden, "Forbidden\n", securityEvent{
+					Level:        zapcore.WarnLevel,
+					Msg:          "request blocked by dynamic repeat-offender ban",
+					Component:    "argus",
+					Action:       "block",
+					RuleID:       "quota_global_ban:" + ban.Policy,
+					Reason:       ban.Reason,
+					MetricReason: "quota_global_ban",
+					ClientIP:     clientIP,
+					Status:       http.StatusForbidden,
 					Extra: []zap.Field{
 						zap.String("policy", ban.Policy),
-						zap.String("ban_prefix", ban.Prefix),
+						zap.String("client_prefix", ban.Prefix),
 						zap.Bool("permanent", ban.Permanent),
 						zap.Int64("expires_at", ban.ExpiresAt),
 					},
@@ -600,10 +677,10 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		}
 
 		// 3. General MMDB lookups (monitor or enforce).
-		for _, entry := range m.mmdbHandlers {
+		for _, entry := range rt.mmdbHandlers {
 			rec, err := entry.reader.Lookup(addr)
 			if err != nil {
-				m.logger.Warn("MMDB lookup error",
+				rt.logger.Warn("MMDB lookup error",
 					zap.String("mmdb", entry.cfg.Name),
 					zap.String("client_ip", clientIP),
 					zap.Error(err),
@@ -611,13 +688,20 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 				continue
 			}
 			eval := entry.cfg.evaluateAt(rec, now)
+			if eval.MalformedExpiry {
+				rt.logger.Warn("MMDB entry has malformed expiry_field; treating as permanent",
+					zap.String("mmdb", entry.cfg.Name),
+					zap.String("expiry_field", entry.cfg.ExpiryField),
+					zap.String("client_ip", clientIP),
+				)
+			}
 			if !eval.Matched {
 				continue
 			}
-			if mmdbValues == nil {
-				mmdbValues = make(map[string][]string, len(m.mmdbHandlers))
+			if mmdbResults == nil {
+				mmdbResults = make(map[string]mmdbMatch, len(rt.mmdbHandlers))
 			}
-			mmdbValues[entry.cfg.Name] = eval.Values
+			mmdbResults[entry.cfg.Name] = eval
 			varPrefix := entry.cfg.VarPrefix
 			caddyhttp.SetVar(r.Context(), varPrefix+"_matched", true)
 			caddyhttp.SetVar(r.Context(), varPrefix+"_values", eval.ValuesStr)
@@ -625,7 +709,7 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 			ruleID := "mmdb:" + entry.cfg.Name
 			if eval.ShouldEnforce {
 				caddyhttp.SetVar(r.Context(), varPrefix+"_action", "block")
-				return m.reject(w, r, entry.cfg.StatusCode, "Forbidden\n", securityEvent{
+				return rt.reject(w, r, entry.cfg.StatusCode, "Forbidden\n", securityEvent{
 					Level:        zapcore.WarnLevel,
 					Msg:          "request blocked by MMDB lookup",
 					Component:    comp,
@@ -642,8 +726,8 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 				})
 			}
 			caddyhttp.SetVar(r.Context(), varPrefix+"_action", "monitor")
-			m.metrics.inc(comp, "monitor", eval.MetricReason)
-			m.decisions.Log(r, securityEvent{
+			rt.metrics.inc(comp, "monitor", eval.MetricReason)
+			rt.decisions.Log(r, securityEvent{
 				Level:     zapcore.InfoLevel,
 				Msg:       "MMDB match (monitor mode)",
 				Component: comp,
@@ -660,8 +744,8 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		}
 
 		// 4. DNS / Host header blacklist.
-		if m.dnsBlacklist.Contains(r.Host) {
-			return m.reject(w, r, http.StatusForbidden, "Forbidden\n", securityEvent{
+		if rt.dnsBlacklist.Contains(r.Host) {
+			return rt.reject(w, r, http.StatusForbidden, "Forbidden\n", securityEvent{
 				Level:     zapcore.WarnLevel,
 				Msg:       "request blocked by DNS blacklist",
 				Component: "argus",
@@ -675,16 +759,16 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	}
 
 	// 5. Request-metadata and cross-signal rule evaluation.
-	if m.rules != nil {
+	if rt.rules != nil {
 		evalCtx := &ruleEvalContext{
-			req:        r,
-			addr:       addr,
-			hasAddr:    addrErr == nil,
-			now:        now,
-			mmdbValues: mmdbValues,
-			app:        m.app,
+			req:         r,
+			addr:        addr,
+			hasAddr:     addrErr == nil,
+			now:         now,
+			mmdbResults: mmdbResults,
+			app:         rt.app,
 		}
-		eval := m.rules.EvaluateContext(evalCtx, m.AnomalyThreshold)
+		eval := rt.rules.EvaluateContext(evalCtx, rt.anomalyThreshold)
 		for _, mon := range eval.Monitored {
 			reason := "rule_monitor"
 			switch mon.mode {
@@ -695,8 +779,8 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 			case ruleModeScore:
 				reason = "rule_score"
 			}
-			m.metrics.inc("argus", "monitor", mon.raw.ID)
-			m.decisions.Log(r, securityEvent{
+			rt.metrics.inc("argus", "monitor", reason)
+			rt.decisions.Log(r, securityEvent{
 				Level:     zapcore.InfoLevel,
 				Msg:       "request matched Argus rule (monitor mode)",
 				Component: "argus",
@@ -708,16 +792,17 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 			})
 		}
 		if eval.Blocked && eval.MatchedRule != nil {
-			return m.reject(w, r, eval.StatusCode, "Forbidden\n", securityEvent{
-				Level:     zapcore.WarnLevel,
-				Msg:       "request blocked by Argus rule",
-				Component: "argus",
-				Action:    "block",
-				RuleID:    eval.MatchedRule.raw.ID,
-				Reason:    "rule_match",
-				ClientIP:  clientIP,
-				Status:    eval.StatusCode,
-				Score:     eval.TotalScore,
+			return rt.reject(w, r, eval.StatusCode, "Forbidden\n", securityEvent{
+				Level:        zapcore.WarnLevel,
+				Msg:          "request blocked by Argus rule",
+				Component:    "argus",
+				Action:       "block",
+				RuleID:       eval.MatchedRule.raw.ID,
+				Reason:       "rule_match",
+				MetricReason: "rule_match",
+				ClientIP:     clientIP,
+				Status:       eval.StatusCode,
+				Score:        eval.TotalScore,
 			})
 		}
 	}
@@ -726,13 +811,13 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	return next.ServeHTTP(w, r)
 }
 
-func (m *Argus) reject(w http.ResponseWriter, r *http.Request, status int, body string, ev securityEvent) error {
+func (rt *argusRuntime) reject(w http.ResponseWriter, r *http.Request, status int, body string, ev securityEvent) error {
 	reason := ev.MetricReason
 	if reason == "" {
 		reason = ev.Reason
 	}
-	m.metrics.inc(ev.Component, ev.Action, reason)
-	m.decisions.Log(r, ev)
+	rt.metrics.inc(ev.Component, ev.Action, reason)
+	rt.decisions.Log(r, ev)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"regexp"
@@ -20,6 +21,8 @@ const (
 	ruleModeBlock   = "block"
 	ruleModeMonitor = "monitor"
 	ruleModeScore   = "score"
+
+	defaultAnomalyThreshold = 10
 )
 
 // Rule defines one legacy v1 request-metadata Argus rule in JSON format.
@@ -61,11 +64,10 @@ type compiledRule struct {
 	targets []compiledTarget
 
 	// v2 fields
-	cond          *compiledCondition
-	setVars       map[string]string
-	maxVars       map[string]int
-	logMonitor    bool
-	quotaPolicies map[string]bool
+	cond       *compiledCondition
+	setVars    map[string]string
+	maxVars    map[string]int
+	logMonitor bool
 }
 
 type targetKind int
@@ -275,44 +277,88 @@ type loadedRuleFile struct {
 	defaultThreshold int
 }
 
+func decodeStrictJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Reject any trailing non-whitespace JSON token.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("unexpected trailing JSON token")
+		}
+		return fmt.Errorf("trailing JSON garbage: %w", err)
+	}
+	return nil
+}
+
 // loadRuleFile parses JSON rule files: either legacy v1 arrays (`[...]`),
-// legacy v1 wrappers (`{"rules":[...]}`), or structured v2 files (`{"version":2,"rules":[...]}`).
+// legacy v1 wrappers (`{"rules":[...]}`), or strict structured v2 files
+// (`{"version":2,"rules":[...]}`). Empty/whitespace-only files return an error
+// so truncated files during hot-reload retain the previous snapshot; use an
+// explicit empty array (`[]` or `{"version":2,"rules":[]}`) to clear rules.
 func loadRuleFile(path string) (loadedRuleFile, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return loadedRuleFile{}, fmt.Errorf("read rule file %q: %w", path, err)
 	}
+	return parseRuleFileBytes(path, raw)
+}
+
+func parseRuleFileBytes(source string, raw []byte) (loadedRuleFile, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return loadedRuleFile{}, nil
+		return loadedRuleFile{}, fmt.Errorf("rule file %q is empty (use [] or {\"version\":2,\"rules\":[]} to clear rules)", source)
 	}
 
 	if trimmed[0] == '[' {
 		var list []Rule
-		if err := json.Unmarshal(trimmed, &list); err != nil {
-			return loadedRuleFile{}, fmt.Errorf("parse JSON rule list %q: %w", path, err)
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&list); err != nil {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON rule list %q: %w", source, err)
 		}
-		compiled, err := compileV1Rules(path, list)
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON rule list %q: unexpected trailing data", source)
+		}
+		compiled, err := compileV1Rules(source, list)
 		if err != nil {
 			return loadedRuleFile{}, err
 		}
 		return loadedRuleFile{compiled: compiled}, nil
 	}
 
+	if trimmed[0] != '{' {
+		return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: expected JSON array or object", source)
+	}
+
 	var probe struct {
 		Version int `json:"version"`
 	}
 	if err := json.Unmarshal(trimmed, &probe); err != nil {
-		return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: %w", path, err)
+		return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: %w", source, err)
 	}
 
 	switch probe.Version {
 	case 0, 1:
 		var wrapper ruleFileWrapper
-		if err := json.Unmarshal(trimmed, &wrapper); err != nil {
-			return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: %w", path, err)
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&wrapper); err != nil {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: %w", source, err)
 		}
-		compiled, err := compileV1Rules(path, wrapper.Rules)
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: unexpected trailing data", source)
+		}
+		if wrapper.Rules == nil {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: missing required 'rules' array", source)
+		}
+		if wrapper.Defaults.AnomalyThreshold < 0 {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON rule file %q: defaults.anomaly_threshold must be non-negative", source)
+		}
+		compiled, err := compileV1Rules(source, wrapper.Rules)
 		if err != nil {
 			return loadedRuleFile{}, err
 		}
@@ -322,14 +368,20 @@ func loadRuleFile(path string) (loadedRuleFile, error) {
 		}, nil
 	case 2:
 		var v2 RuleFileV2
-		if err := json.Unmarshal(trimmed, &v2); err != nil {
-			return loadedRuleFile{}, fmt.Errorf("parse JSON v2 rule file %q: %w", path, err)
+		if err := decodeStrictJSON(trimmed, &v2); err != nil {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON v2 rule file %q: %w", source, err)
+		}
+		if v2.Rules == nil {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON v2 rule file %q: missing required 'rules' array", source)
+		}
+		if v2.Defaults.AnomalyThreshold < 0 {
+			return loadedRuleFile{}, fmt.Errorf("parse JSON v2 rule file %q: defaults.anomaly_threshold must be non-negative", source)
 		}
 		var compiled []*compiledRule
 		for _, r := range v2.Rules {
 			cr, err := compileRuleV2(r)
 			if err != nil {
-				return loadedRuleFile{}, fmt.Errorf("%s: %w", path, err)
+				return loadedRuleFile{}, fmt.Errorf("%s: %w", source, err)
 			}
 			if cr != nil {
 				compiled = append(compiled, cr)
@@ -340,7 +392,7 @@ func loadRuleFile(path string) (loadedRuleFile, error) {
 			defaultThreshold: v2.Defaults.AnomalyThreshold,
 		}, nil
 	default:
-		return loadedRuleFile{}, fmt.Errorf("%s: unsupported rule file version %d", path, probe.Version)
+		return loadedRuleFile{}, fmt.Errorf("%s: unsupported rule file version %d", source, probe.Version)
 	}
 }
 
@@ -381,9 +433,7 @@ func newRuleSet(paths []string, logger *zap.Logger) (*ruleSet, error) {
 		paths:  append([]string(nil), paths...),
 		logger: logger,
 	}
-	if err := rs.reload(); err != nil {
-		return nil, err
-	}
+	// Watch before initial load so updates racing startup are never missed.
 	for _, p := range rs.paths {
 		path := p
 		w, err := newFileWatcher(path, logger, func() {
@@ -401,6 +451,10 @@ func newRuleSet(paths []string, logger *zap.Logger) (*ruleSet, error) {
 		}
 		rs.watchers = append(rs.watchers, w)
 	}
+	if err := rs.reload(); err != nil {
+		rs.Close()
+		return nil, err
+	}
 	return rs, nil
 }
 
@@ -415,6 +469,9 @@ func (rs *ruleSet) reload() error {
 			return err
 		}
 		if loaded.defaultThreshold > 0 {
+			if defaultThreshold > 0 && defaultThreshold != loaded.defaultThreshold {
+				return fmt.Errorf("%s: conflicting defaults.anomaly_threshold (%d vs %d)", p, loaded.defaultThreshold, defaultThreshold)
+			}
 			defaultThreshold = loaded.defaultThreshold
 		}
 		compiled = append(compiled, loaded.compiled...)
@@ -455,8 +512,12 @@ func (rs *ruleSet) EvaluateContext(ctx *ruleEvalContext, anomalyThreshold int) r
 	if snap == nil || len(snap.rules) == 0 {
 		return ruleEvalResult{}
 	}
+	// Threshold precedence: explicit handler threshold > rule-file default > built-in 10.
 	if anomalyThreshold <= 0 {
 		anomalyThreshold = snap.defaultThreshold
+	}
+	if anomalyThreshold <= 0 {
+		anomalyThreshold = defaultAnomalyThreshold
 	}
 	var res ruleEvalResult
 	for _, cr := range snap.rules {

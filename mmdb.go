@@ -19,6 +19,11 @@ import (
 const (
 	mmdbModeMonitor = "monitor"
 	mmdbModeEnforce = "enforce"
+
+	// MMDB files up to 64 MiB are loaded into immutable memory via FromBytes so
+	// external in-place overwrites or truncations can never SIGBUS or corrupt live
+	// lookups. Larger files use mmap and require atomic rename publication.
+	mmdbCopyMaxBytes = 64 << 20
 )
 
 // MMDBConfig configures a general MaxMind DB (`.mmdb`) lookup stage inside `argus`.
@@ -96,11 +101,12 @@ func (c *MMDBConfig) normalizeAndValidate() error {
 
 // mmdbMatch is the evaluated result of an MMDB lookup for one request.
 type mmdbMatch struct {
-	Values        []string
-	ValuesStr     string
-	MetricReason  string
-	Matched       bool
-	ShouldEnforce bool
+	Values          []string
+	ValuesStr       string
+	MetricReason    string
+	Matched         bool
+	ShouldEnforce   bool
+	MalformedExpiry bool
 }
 
 // evaluate applies expiry check, field extraction, ignore/match filters,
@@ -112,8 +118,13 @@ func (c *MMDBConfig) evaluate(record any) mmdbMatch {
 // evaluateAt evaluates record at the supplied timestamp, ignoring expired entries
 // when ExpiryField is configured.
 func (c *MMDBConfig) evaluateAt(record any, now time.Time) mmdbMatch {
-	if c.ExpiryField != "" && isRecordExpired(record, c.ExpiryField, now) {
-		record = nil
+	malformedExpiry := false
+	if c.ExpiryField != "" {
+		expired, malformed := checkRecordExpiry(record, c.ExpiryField, now)
+		malformedExpiry = malformed
+		if expired {
+			record = nil
+		}
 	}
 	values := extractMMDBValues(record, c.Field, c.Delimiter)
 	filtered := make([]string, 0, len(values))
@@ -152,26 +163,28 @@ func (c *MMDBConfig) evaluateAt(record any, now time.Time) mmdbMatch {
 			valStr = "not_matched"
 		}
 		return mmdbMatch{
-			Values:        filtered,
-			ValuesStr:     valStr,
-			MetricReason:  "mmdb_inverted",
-			Matched:       true,
-			ShouldEnforce: c.Mode == mmdbModeEnforce,
+			Values:          filtered,
+			ValuesStr:       valStr,
+			MetricReason:    "mmdb_inverted",
+			Matched:         true,
+			ShouldEnforce:   c.Mode == mmdbModeEnforce,
+			MalformedExpiry: malformedExpiry,
 		}
 	}
 
 	if !rawHit {
 		// If the IP had non-ignored values in the DB, expose them in monitor
 		// mode only when no explicit match filter narrowed the trigger.
-		return mmdbMatch{Matched: false}
+		return mmdbMatch{Matched: false, MalformedExpiry: malformedExpiry}
 	}
 
 	return mmdbMatch{
-		Values:        matchedVals,
-		ValuesStr:     joinValues(matchedVals, c.Delimiter),
-		MetricReason:  metricReason,
-		Matched:       true,
-		ShouldEnforce: c.Mode == mmdbModeEnforce,
+		Values:          matchedVals,
+		ValuesStr:       joinValues(matchedVals, c.Delimiter),
+		MetricReason:    metricReason,
+		Matched:         true,
+		ShouldEnforce:   c.Mode == mmdbModeEnforce,
+		MalformedExpiry: malformedExpiry,
 	}
 }
 
@@ -288,24 +301,31 @@ func isEmptyRecord(record any) bool {
 	}
 }
 
-// isRecordExpired extracts expiryField from record and returns true iff it
-// represents a positive timestamp <= now. Missing or <= 0 values are permanent.
-func isRecordExpired(record any, expiryField string, now time.Time) bool {
+// checkRecordExpiry inspects expiryField in record and returns (expired, malformed).
+// Missing or <= 0 values are permanent (false, false). Present values that cannot
+// be parsed as Unix seconds or RFC3339 return (false, true) so callers can warn.
+func checkRecordExpiry(record any, expiryField string, now time.Time) (bool, bool) {
 	if isEmptyRecord(record) || strings.TrimSpace(expiryField) == "" {
-		return false
+		return false, false
 	}
 	raw, ok := lookupRawField(record, strings.Split(strings.TrimSpace(expiryField), "."))
 	if !ok || raw == nil {
-		return false
+		return false, false
+	}
+	if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
+		return false, false
 	}
 	expiresAt, ok := parseExpiryTimestamp(raw)
-	if !ok || expiresAt <= 0 {
-		return false
+	if !ok {
+		return false, true
+	}
+	if expiresAt <= 0 {
+		return false, false
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	return expiresAt <= now.Unix()
+	return expiresAt <= now.Unix(), false
 }
 
 func lookupRawField(cur any, path []string) (any, bool) {
@@ -421,9 +441,7 @@ func newMMDBReader(path, expectedType string, logger *zap.Logger) (*mmdbReader, 
 		names:        make(map[string]int),
 		logger:       logger,
 	}
-	if err := r.reload(); err != nil {
-		return nil, err
-	}
+	// Watch before initial load so updates racing startup are never missed.
 	w, err := newFileWatcher(path, logger, func() {
 		if err := r.reload(); err != nil {
 			r.reloadErrors.Add(1)
@@ -441,6 +459,12 @@ func newMMDBReader(path, expectedType string, logger *zap.Logger) (*mmdbReader, 
 	} else {
 		r.watcher = w
 	}
+	if err := r.reload(); err != nil {
+		if r.watcher != nil {
+			r.watcher.Close()
+		}
+		return nil, err
+	}
 	return r, nil
 }
 
@@ -457,9 +481,30 @@ func (r *mmdbReader) unlockAll() {
 }
 
 func (r *mmdbReader) reload() error {
-	next, err := maxminddb.Open(r.path)
-	if err != nil {
-		return fmt.Errorf("open MMDB %q: %w", r.path, err)
+	info, statErr := os.Stat(r.path)
+	if statErr != nil {
+		return fmt.Errorf("stat MMDB %q: %w", r.path, statErr)
+	}
+	var (
+		next     *maxminddb.Reader
+		err      error
+		loadMode = "copy"
+	)
+	if info.Size() <= mmdbCopyMaxBytes {
+		data, readErr := os.ReadFile(r.path)
+		if readErr != nil {
+			return fmt.Errorf("read MMDB %q: %w", r.path, readErr)
+		}
+		next, err = maxminddb.FromBytes(data)
+		if err != nil {
+			return fmt.Errorf("parse MMDB %q: %w", r.path, err)
+		}
+	} else {
+		loadMode = "mmap"
+		next, err = maxminddb.Open(r.path)
+		if err != nil {
+			return fmt.Errorf("open MMDB %q: %w", r.path, err)
+		}
 	}
 	meta := next.Metadata
 	if r.expectedType != "" && meta.DatabaseType != r.expectedType {
@@ -483,6 +528,7 @@ func (r *mmdbReader) reload() error {
 	}
 	r.logger.Info("MMDB loaded",
 		zap.String("path", r.path),
+		zap.String("load_mode", loadMode),
 		zap.String("database_type", meta.DatabaseType),
 		zap.Uint("nodes", meta.NodeCount),
 		zap.Uint("build_epoch", meta.BuildEpoch),

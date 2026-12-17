@@ -103,12 +103,79 @@ func readIPFile(path string) ([]string, error) {
 	return entries, nil
 }
 
-// buildIPTrie compiles entries into an iptrie.Trie. When strict is true (used
-// for whitelists), any invalid entry returns an error so an operator's exemption
-// is never silently dropped; when strict is false (used for blacklists), invalid
-// lines are logged and skipped.
-func buildIPTrie(entries []string, strict bool, logger *zap.Logger) (*iptrie.Trie, int, error) {
-	trie := iptrie.NewTrie()
+// dualTrie maintains separate IPv4 and IPv6 radix tries so address families
+// are never conflated (e.g. `::/0` matches only IPv6, never IPv4, matching
+// netip.Prefix.Contains semantics).
+type dualTrie struct {
+	v4 *iptrie.Trie
+	v6 *iptrie.Trie
+}
+
+func newDualTrie() *dualTrie {
+	return &dualTrie{
+		v4: iptrie.NewTrie(),
+		v6: iptrie.NewTrie(),
+	}
+}
+
+func (d *dualTrie) Insert(prefix netip.Prefix, value any) {
+	if prefix.Addr().Is4() {
+		d.v4.Insert(prefix, value)
+	} else {
+		d.v6.Insert(prefix, value)
+	}
+}
+
+func (d *dualTrie) Contains(addr netip.Addr) bool {
+	if d == nil || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return d.v4.Contains(addr)
+	}
+	return d.v6.Contains(addr)
+}
+
+func (d *dualTrie) Find(addr netip.Addr) any {
+	if d == nil || !addr.IsValid() {
+		return nil
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return d.v4.Find(addr)
+	}
+	return d.v6.Find(addr)
+}
+
+// ContainingNetworks returns containing prefixes in ascending prefix length
+// with native IPv4 prefixes preserved for IPv4 queries.
+func (d *dualTrie) ContainingNetworks(addr netip.Addr) []netip.Prefix {
+	if d == nil || !addr.IsValid() {
+		return nil
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		raw := d.v4.ContainingNetworks(addr)
+		out := make([]netip.Prefix, 0, len(raw))
+		for _, p := range raw {
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				out = append(out, netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96))
+			} else if p.Addr().Is4() {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	return d.v6.ContainingNetworks(addr)
+}
+
+// buildIPTrie compiles entries into a family-segregated dualTrie. When strict
+// is true (used for whitelists), any invalid entry returns an error so an
+// operator's exemption is never silently dropped; when strict is false (used
+// for blacklists), invalid lines are logged and skipped.
+func buildIPTrie(entries []string, strict bool, logger *zap.Logger) (*dualTrie, int, error) {
+	trie := newDualTrie()
 	expanded := expandEntries(entries)
 	valid := 0
 	for _, entry := range expanded {
@@ -139,7 +206,7 @@ type ipSet struct {
 	logger     *zap.Logger
 
 	reloadErrors atomic.Uint64
-	trie         atomic.Pointer[iptrie.Trie]
+	trie         atomic.Pointer[dualTrie]
 	count        atomic.Int64
 
 	watcher *fileWatcher
@@ -156,9 +223,7 @@ func newIPSet(name, path string, inline []string, strict bool, logger *zap.Logge
 		strict: strict,
 		logger: logger,
 	}
-	if err := s.reload(); err != nil {
-		return nil, err
-	}
+	// Watch before initial load so updates racing startup are never missed.
 	if path != "" {
 		w, err := newFileWatcher(path, logger, func() {
 			if err := s.reload(); err != nil {
@@ -179,6 +244,12 @@ func newIPSet(name, path string, inline []string, strict bool, logger *zap.Logge
 		} else {
 			s.watcher = w
 		}
+	}
+	if err := s.reload(); err != nil {
+		if s.watcher != nil {
+			s.watcher.Close()
+		}
+		return nil, err
 	}
 	return s, nil
 }
@@ -261,9 +332,6 @@ func newDNSSet(path string, logger *zap.Logger) (*dnsSet, error) {
 		logger = zap.NewNop()
 	}
 	d := &dnsSet{path: path, logger: logger}
-	if err := d.reload(); err != nil {
-		return nil, err
-	}
 	if path != "" {
 		w, err := newFileWatcher(path, logger, func() {
 			if err := d.reload(); err != nil {
@@ -279,6 +347,12 @@ func newDNSSet(path string, logger *zap.Logger) (*dnsSet, error) {
 		} else {
 			d.watcher = w
 		}
+	}
+	if err := d.reload(); err != nil {
+		if d.watcher != nil {
+			d.watcher.Close()
+		}
+		return nil, err
 	}
 	return d, nil
 }

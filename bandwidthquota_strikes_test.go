@@ -83,7 +83,10 @@ func TestStrikeBanSecondBreachPermanentAndGlobalSync(t *testing.T) {
 
 	app := &App{logger: zap.NewNop()}
 	defer app.Stop()
-	manager := app.AcquireUsageManager(dbPath, minimumRetention, rotationPolicy{})
+	manager, err := app.AcquireUsageManager(dbPath, minimumRetention, rotationPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !manager.waitLoaded(testLoadTimeout) {
 		t.Fatal("history did not load")
 	}
@@ -105,16 +108,15 @@ func TestStrikeBanSecondBreachPermanentAndGlobalSync(t *testing.T) {
 	}
 
 	isoHandler := &BandwidthQuota{
-		app:           app,
-		policyName:    "iso",
-		IPv4Prefix:    32,
-		IPv6Prefix:    64,
-		manager:       manager,
-		windows:       []quotaWindow{{duration: 24 * time.Hour, limit: 100, label: "24h0m0s"}},
-		strikePolicy:  sp,
-		logger:        zap.NewNop(),
-		decisions:     &decisionLogger{logger: zap.NewNop()},
-		lastBlockLogs: make(map[string]time.Time),
+		app:          app,
+		policyName:   "iso",
+		IPv4Prefix:   32,
+		IPv6Prefix:   64,
+		manager:      manager,
+		windows:      []quotaWindow{{duration: 24 * time.Hour, limit: 100, label: "24h0m0s"}},
+		strikePolicy: sp,
+		logger:       zap.NewNop(),
+		decisions:    &decisionLogger{logger: zap.NewNop()},
 		metrics: quotaMetrics{
 			countedBytes: prometheus.NewCounter(prometheus.CounterOpts{Name: "t_cb"}),
 			blocked:      prometheus.NewCounter(prometheus.CounterOpts{Name: "t_bl"}),
@@ -234,15 +236,14 @@ func TestStrikeBanDecayingTTLAndIPv6Slash64AndMinWindow(t *testing.T) {
 	}
 
 	h := &BandwidthQuota{
-		policyName:    "iso",
-		IPv4Prefix:    32,
-		IPv6Prefix:    64,
-		manager:       manager,
-		windows:       windows,
-		strikePolicy:  sp,
-		logger:        zap.NewNop(),
-		decisions:     &decisionLogger{logger: zap.NewNop()},
-		lastBlockLogs: make(map[string]time.Time),
+		policyName:   "iso",
+		IPv4Prefix:   32,
+		IPv6Prefix:   64,
+		manager:      manager,
+		windows:      windows,
+		strikePolicy: sp,
+		logger:       zap.NewNop(),
+		decisions:    &decisionLogger{logger: zap.NewNop()},
 		metrics: quotaMetrics{
 			countedBytes: prometheus.NewCounter(prometheus.CounterOpts{Name: "t2_cb"}),
 			blocked:      prometheus.NewCounter(prometheus.CounterOpts{Name: "t2_bl"}),
@@ -327,14 +328,13 @@ func TestHotReloadWhitelistUnbansClientImmediately(t *testing.T) {
 	defer wl.Close()
 
 	h := &BandwidthQuota{
-		policyName:    "iso",
-		IPv4Prefix:    32,
-		IPv6Prefix:    64,
-		manager:       manager,
-		whitelist:     wl,
-		logger:        zap.NewNop(),
-		decisions:     &decisionLogger{logger: zap.NewNop()},
-		lastBlockLogs: make(map[string]time.Time),
+		policyName: "iso",
+		IPv4Prefix: 32,
+		IPv6Prefix: 64,
+		manager:    manager,
+		whitelist:  wl,
+		logger:     zap.NewNop(),
+		decisions:  &decisionLogger{logger: zap.NewNop()},
 		metrics: quotaMetrics{
 			countedBytes: prometheus.NewCounter(prometheus.CounterOpts{Name: "t3_cb"}),
 			blocked:      prometheus.NewCounter(prometheus.CounterOpts{Name: "t3_bl"}),

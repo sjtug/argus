@@ -168,7 +168,10 @@ func TestAppStopAndOverlappingOwnership(t *testing.T) {
 	if old == fallbackApp() {
 		t.Fatal("admin router did not resolve the configured App")
 	}
-	m := old.AcquireUsageManager(path, time.Hour, rotationPolicy{})
+	m, err := old.AcquireUsageManager(path, time.Hour, rotationPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !m.waitLoaded(testLoadTimeout) {
 		t.Fatal("load timed out")
 	}
@@ -189,8 +192,8 @@ func TestAppStopAndOverlappingOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.Stop()
-	if next.AcquireUsageManager(path, time.Hour, rotationPolicy{}) != m {
-		t.Fatal("reopened locked bbolt database")
+	if got, err := next.AcquireUsageManager(path, time.Hour, rotationPolicy{}); err != nil || got != m {
+		t.Fatalf("reopened locked bbolt database: %v", err)
 	}
 	if nextWriter, err := next.AcquireLogWriter(logFile, LogRollConfig{}); err != nil || nextWriter != w {
 		t.Fatalf("log was reopened: %v", err)
@@ -233,11 +236,15 @@ func TestAppStopAndOverlappingOwnership(t *testing.T) {
 			t.Fatal("rule watcher not stopped")
 		}
 	}
-	if _, err := w.Write(nil); !errors.Is(err, io.ErrClosedPipe) || m.currentDB() != nil || next.globalBanSnap.Load() != nil {
+	if _, err := w.Write(nil); !errors.Is(err, io.ErrClosedPipe) || m.currentDB() != nil || next.banHub != nil {
 		t.Fatal("Stop leaked resources")
 	}
 	checkMetric(t, reg, "caddy_bandwidth_quota_state_loaded", 0, "state_path", path)
-	reopened := next.AcquireUsageManager(path, time.Hour, rotationPolicy{})
+	reopened, err := next.AcquireUsageManager(path, time.Hour, rotationPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.ReleaseUsageManager(path, reopened)
 	if !reopened.waitLoaded(testLoadTimeout) || usedBytes(reopened, "192.0.2.3/32") != 7 {
 		t.Fatal("Stop did not persist usage")
 	}
@@ -325,7 +332,10 @@ func TestConcurrentResourceLeases(t *testing.T) {
 	writeConfig(t, file, `[]`)
 	a := new(App)
 	defer a.Stop()
-	m := a.AcquireUsageManager(path, time.Hour, rotationPolicy{})
+	m, err := a.AcquireUsageManager(path, time.Hour, rotationPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	w, err := a.AcquireLogWriter(logFile, LogRollConfig{Disabled: true})
 	if err != nil {
 		t.Fatal(err)
@@ -338,7 +348,11 @@ func TestConcurrentResourceLeases(t *testing.T) {
 	for range 12 {
 		wg.Go(func() {
 			for range 20 {
-				mgr := a.AcquireUsageManager(path, time.Hour, rotationPolicy{})
+				mgr, err := a.AcquireUsageManager(path, time.Hour, rotationPolicy{})
+				if err != nil {
+					t.Error(err)
+					return
+				}
 				writer, err := a.AcquireLogWriter(logFile, LogRollConfig{})
 				if err != nil {
 					t.Error(err)

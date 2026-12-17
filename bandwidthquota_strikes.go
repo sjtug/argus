@@ -506,71 +506,128 @@ func (m *usageManager) recordStrike(policy, prefix string, sp strikePolicy, ua s
 	}
 
 	// Persist immediately so strikes & bans survive abrupt restarts.
-	m.persistStrikeAndBan(key, sr, newBan)
+	if err := m.persistStrikeAndBan(key, sr, newBan); err != nil && !errors.Is(err, errNoDatabase) {
+		m.logPersistenceError(err)
+	}
 	return outcome
 }
 
-func (m *usageManager) upsertBan(rec banRecord) {
+// upsertBan records a manual ban in memory and bbolt. When persistence is active
+// and the database write fails, the in-memory mutation is rolled back and an error
+// is returned so callers never report a failed durable write as success.
+func (m *usageManager) upsertBan(rec banRecord) (bool, error) {
 	key := strikeKey(rec.Policy, rec.Prefix)
 	m.strikeMu.Lock()
 	defer m.strikeMu.Unlock()
+	prev, hadPrev := m.bans[key]
 	m.bans[key] = rec
+	if err := m.persistStrikeAndBan(key, strikeRecord{}, &rec); err != nil {
+		if errors.Is(err, errNoDatabase) {
+			m.strikeVersion++
+			m.publishBansLocked()
+			return false, nil
+		}
+		if hadPrev {
+			m.bans[key] = prev
+		} else {
+			delete(m.bans, key)
+		}
+		m.logPersistenceError(err)
+		return false, err
+	}
 	m.strikeVersion++
 	m.publishBansLocked()
-	m.persistStrikeAndBan(key, strikeRecord{}, &rec)
+	return true, nil
 }
 
-func (m *usageManager) removeBan(policy, prefix string, clearStrikes bool) int {
+// removeBan removes matching ban entries (and optionally strike histories) from
+// memory and bbolt, returning the logical ban keys removed, strike keys cleared,
+// whether the deletion was durably persisted, and any database error.
+func (m *usageManager) removeBan(policy, prefix string, clearStrikes bool) ([]string, []string, bool, error) {
 	m.strikeMu.Lock()
 	defer m.strikeMu.Unlock()
-	var removedKeys []string
+	prevBans := make(map[string]banRecord)
+	prevStrikes := make(map[string]strikeRecord)
+	var removedBanKeys []string
+	var clearedStrikeKeys []string
 	if policy == "" {
 		for k, rec := range m.bans {
 			if rec.Prefix == prefix {
-				delete(m.bans, k)
-				removedKeys = append(removedKeys, k)
+				prevBans[k] = rec
+				removedBanKeys = append(removedBanKeys, k)
 			}
 		}
 		if clearStrikes {
-			for k := range m.strikes {
+			for k, sr := range m.strikes {
 				if strings.HasSuffix(k, "\x00"+prefix) {
-					delete(m.strikes, k)
-					removedKeys = append(removedKeys, k)
+					prevStrikes[k] = sr
+					clearedStrikeKeys = append(clearedStrikeKeys, k)
 				}
 			}
 		}
 	} else {
 		key := strikeKey(policy, prefix)
-		if _, ok := m.bans[key]; ok {
-			delete(m.bans, key)
-			removedKeys = append(removedKeys, key)
+		if rec, ok := m.bans[key]; ok {
+			prevBans[key] = rec
+			removedBanKeys = append(removedBanKeys, key)
 		}
 		if clearStrikes {
-			delete(m.strikes, key)
+			if sr, ok := m.strikes[key]; ok {
+				prevStrikes[key] = sr
+				clearedStrikeKeys = append(clearedStrikeKeys, key)
+			}
 		}
 	}
 
-	if len(removedKeys) > 0 || clearStrikes {
+	if len(removedBanKeys) == 0 && len(clearedStrikeKeys) == 0 && !clearStrikes {
+		return nil, nil, m.persistent.Load(), nil
+	}
+
+	persisted := true
+	err := m.updateDB(func(tx *bolt.Tx) error {
+		bb := tx.Bucket(bansBucketName)
+		sb := tx.Bucket(strikesBucketName)
+		for _, k := range removedBanKeys {
+			if bb != nil {
+				if err := bb.Delete([]byte(k)); err != nil {
+					return err
+				}
+			}
+		}
+		if clearStrikes && sb != nil {
+			for _, k := range clearedStrikeKeys {
+				if err := sb.Delete([]byte(k)); err != nil {
+					return err
+				}
+			}
+			if policy != "" {
+				if err := sb.Delete([]byte(strikeKey(policy, prefix))); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errNoDatabase) {
+			persisted = false
+		} else {
+			m.logPersistenceError(err)
+			return nil, nil, false, err
+		}
+	}
+
+	for _, k := range removedBanKeys {
+		delete(m.bans, k)
+	}
+	for _, k := range clearedStrikeKeys {
+		delete(m.strikes, k)
+	}
+	if len(removedBanKeys) > 0 || len(clearedStrikeKeys) > 0 {
 		m.strikeVersion++
 		m.publishBansLocked()
-		_ = m.updateDB(func(tx *bolt.Tx) error {
-			bb := tx.Bucket(bansBucketName)
-			sb := tx.Bucket(strikesBucketName)
-			for _, k := range removedKeys {
-				if bb != nil {
-					_ = bb.Delete([]byte(k))
-				}
-				if clearStrikes && sb != nil {
-					_ = sb.Delete([]byte(k))
-				}
-			}
-			if clearStrikes && policy != "" && sb != nil {
-				_ = sb.Delete([]byte(strikeKey(policy, prefix)))
-			}
-			return nil
-		})
 	}
-	return len(removedKeys)
+	return removedBanKeys, clearedStrikeKeys, persisted, nil
 }
 
 func (m *usageManager) listBans(policy string, now time.Time) []banRecord {
@@ -607,8 +664,8 @@ func (m *usageManager) activeBansCount(policy string) int {
 	return n
 }
 
-func (m *usageManager) persistStrikeAndBan(key string, sr strikeRecord, ban *banRecord) {
-	err := m.updateDB(func(tx *bolt.Tx) error {
+func (m *usageManager) persistStrikeAndBan(key string, sr strikeRecord, ban *banRecord) error {
+	return m.updateDB(func(tx *bolt.Tx) error {
 		if len(sr.Strikes) > 0 {
 			sb, err := tx.CreateBucketIfNotExists(strikesBucketName)
 			if err != nil {
@@ -637,9 +694,6 @@ func (m *usageManager) persistStrikeAndBan(key string, sr strikeRecord, ban *ban
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, errNoDatabase) {
-		m.logPersistenceError(err)
-	}
 }
 
 func (m *usageManager) deleteBanKey(key string) {

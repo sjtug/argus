@@ -383,12 +383,20 @@ func (m *usageManager) updateDB(fn func(*bolt.Tx) error) error {
 
 func (m *usageManager) disablePersistence(err error) {
 	m.dbMu.Lock()
-	defer m.dbMu.Unlock()
 	if m.db != nil {
 		_ = m.db.Close()
 		m.db = nil
 	}
 	m.persistent.Store(false)
+	m.dbMu.Unlock()
+	// Clear pending persistence bookkeeping so non-persistent operation stays bounded.
+	for i := range m.shards {
+		s := &m.shards[i]
+		s.mu.Lock()
+		clear(s.dirty)
+		clear(s.deletions)
+		s.mu.Unlock()
+	}
 	m.logger.Error(
 		"bandwidth quota persistence disabled; continuing with in-memory state",
 		zap.String("path", m.path),
@@ -613,7 +621,10 @@ func (m *usageManager) record(prefix string, amount uint64) {
 		state = new(prefixUsage)
 		s.usage[prefix] = state
 	}
-	s.markDirty(prefix, second, state.add(second, amount))
+	total := state.add(second, amount)
+	if m.persistent.Load() {
+		s.markDirty(prefix, second, total)
+	}
 }
 
 func (m *usageManager) check(prefix string, windows []quotaWindow) []violation {
@@ -636,21 +647,27 @@ func (m *usageManager) check(prefix string, windows []quotaWindow) []violation {
 }
 
 // usageRatios returns the maximum utilization ratio (`used / limit`) across
-// windows together with per-window ratios keyed by window duration.
+// windows together with per-window ratios keyed by window duration. For an
+// active non-exempt policy with no recorded bytes yet, ratios are explicitly 0.0.
 func (m *usageManager) usageRatios(prefix string, windows []quotaWindow) (float64, map[time.Duration]float64) {
 	if len(windows) == 0 {
 		return 0, nil
 	}
+	ratios := make(map[time.Duration]float64, len(windows))
 	s := m.shard(prefix)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.usage[prefix]
 	if state == nil {
-		return 0, nil
+		for _, window := range windows {
+			if window.limit > 0 {
+				ratios[window.duration] = 0
+			}
+		}
+		return 0, ratios
 	}
 	nowSec := m.currentSecond()
 	var maxRatio float64
-	ratios := make(map[time.Duration]float64, len(windows))
 	for _, window := range windows {
 		if window.limit == 0 {
 			continue
@@ -771,6 +788,7 @@ func (m *usageManager) prune() {
 	nowTime := m.now()
 	cutoff := m.currentSecond() - int64(m.retention/time.Second)
 	m.mu.Unlock()
+	persistent := m.persistent.Load()
 	for i := range m.shards {
 		s := &m.shards[i]
 		s.mu.Lock()
@@ -778,7 +796,9 @@ func (m *usageManager) prune() {
 			for _, second := range state.prune(cutoff) {
 				key := bucketKey{prefix, second}
 				delete(s.dirty, key)
-				s.deletions[key] = struct{}{}
+				if persistent {
+					s.deletions[key] = struct{}{}
+				}
 			}
 			if len(state.buckets) == 0 {
 				delete(s.usage, prefix)
@@ -787,6 +807,56 @@ func (m *usageManager) prune() {
 		s.mu.Unlock()
 	}
 	m.pruneExpiredBans(nowTime)
+}
+
+// flushDeltas merges in-memory live traffic deltas onto existing persisted buckets
+// when shutdown aborts before asynchronous history loading completed (preventing
+// partial live totals from overwriting unmerged persisted history).
+func (m *usageManager) flushDeltas() {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	if !m.persistent.Load() {
+		return
+	}
+	type deltaEntry struct {
+		key   []byte
+		delta uint64
+	}
+	var entries []deltaEntry
+	for i := range m.shards {
+		s := &m.shards[i]
+		s.mu.Lock()
+		for key, delta := range s.dirty {
+			if delta > 0 {
+				entries = append(entries, deltaEntry{key: encodeKey(key.prefix, key.second), delta: delta})
+			}
+		}
+		s.mu.Unlock()
+	}
+	if len(entries) == 0 {
+		return
+	}
+	err := m.updateDB(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists(usageBucketName)
+		if err != nil {
+			return err
+		}
+		var encoded [8]byte
+		for _, item := range entries {
+			existing := uint64(0)
+			if raw := bucket.Get(item.key); len(raw) == 8 {
+				existing = binary.BigEndian.Uint64(raw)
+			}
+			binary.BigEndian.PutUint64(encoded[:], saturatingAdd(existing, item.delta))
+			if err := bucket.Put(item.key, encoded[:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errNoDatabase) {
+		m.logPersistenceError(err)
+	}
 }
 
 // Destruct is called once when the last App releases the pooled database.
@@ -800,7 +870,11 @@ func (m *usageManager) close() {
 	<-m.done
 	<-m.loadDone
 	m.prune()
-	m.flush()
+	if m.loaded.Load() {
+		m.flush()
+	} else {
+		m.flushDeltas()
+	}
 	m.dbMu.Lock()
 	defer m.dbMu.Unlock()
 	if m.db != nil {

@@ -102,10 +102,10 @@ https://example.com {
 
 ## JSON v2 Rules & Multi-Node MMDB Signals
 
-- Rule files accept legacy v1 JSON arrays (`[...]`) or structured v2 JSON objects (`{"version": 2, "defaults": {...}, "rules": [...]}`).
-- V2 rules support compound `all` / `any` / `not` predicates over HTTP fields (`path`, `uri`, `query`, `method`, `host`, `user_agent`, `referer`, `header.<name>`, `headers`, `client_ip`, `var.<name>`), MMDB matches (`mmdb.<name>`, `mmdb.<name>.matched`), and live `bandwidth_quota` policy signals (`quota.strikes.<policy>`, `quota.ratio.<policy>`, `quota.ratio.<policy>.<window>`).
+- Rule files accept legacy v1 JSON arrays (`[...]`) or strict structured v2 JSON objects (`{"version": 2, "defaults": {...}, "rules": [...]}`; normative schema in [schema/rules-v2.schema.json](schema/rules-v2.schema.json)). Empty files are rejected on reload; pass `[]` or `{"version": 2, "rules": []}` to intentionally clear rules.
+- V2 rules support compound `all` / `any` / `not` predicates over HTTP fields (`path`, `uri`, `query`, `method`, `host`, `user_agent`, `referer`, `header.<name>`, `headers`, `client_ip`, `var.<name>`), MMDB matches (`mmdb.<name>`, `mmdb.<name>.matched`), and live `bandwidth_quota` policy signals (`quota.strikes.<policy>`, `quota.ratio.<policy>`, `quota.ratio.<policy>.<window>`). Unregistered or exempt quota signals are explicitly absent (never coerced to `0` on numeric comparisons).
 - Actions include `block`, `allow` (short-circuit), `monitor`, `score`, and `set_var` (`set_vars` plus monotonic `max_vars` for driving downstream Caddy matchers or handlers via request variables).
-- `mmdb` blocks accept optional `expiry_field <dot.path>` (Unix seconds or RFC3339; `0` or absent = permanent) so fleet-synced ban MMDBs expire entries on the exact second even between rebuilds.
+- `mmdb` blocks load files up to 64 MiB as immutable copies (immune to external in-place overwrites; larger mmap'd DBs require atomic `rename(2)` publication) and accept optional `expiry_field <dot.path>` (Unix seconds or RFC3339; `0` or absent = permanent) so fleet-synced ban MMDBs expire entries on the exact second even between rebuilds.
 - Admin API `POST` / `DELETE /argus/bans` emit structured `ban` / `unban` JSON audit events to the shared decision log sink for fleet ClickHouse reconciliation.
 
 ## Prometheus Metrics

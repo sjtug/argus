@@ -122,14 +122,7 @@ func (m *appMetrics) Collect(ch chan<- prometheus.Metric) {
 	}
 	a.mu.Unlock()
 	now := time.Now()
-	var bans float64
-	a.banMu.Lock()
-	for _, rec := range a.globalBans {
-		if !rec.expiredAt(now) {
-			bans++
-		}
-	}
-	a.banMu.Unlock()
+	bans := a.activeGlobalBansCount(now)
 	ch <- prometheus.MustNewConstMetric(entriesDesc, prometheus.GaugeValue, bans, "global_bans", "global")
 	for l, v := range samples {
 		if l.kind == "mmdb" {
