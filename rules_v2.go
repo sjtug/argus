@@ -779,7 +779,7 @@ func (cc *compiledCondition) extractStrings(ctx *ruleEvalContext) ([]string, boo
 }
 
 // applyMaxVar sets key to max(existing, val) as a decimal string in Caddy vars,
-// so multiple escalating rules compose monotonically (e.g. cerberus_difficulty).
+// so multiple escalating rules compose monotonically (e.g. challenge difficulty or risk tier).
 func applyMaxVar(r *http.Request, key string, val int) int {
 	best := val
 	if existing := caddyhttp.GetVar(r.Context(), key); existing != nil {

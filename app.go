@@ -568,7 +568,7 @@ func (a *App) addManualBanNormalized(rec banRecord) (banRecord, error) {
 }
 
 // RegisterPolicyView registers a BandwidthQuota policy so Argus v2 rules can
-// evaluate live strike counts and quota utilization ratios before Cerberus.
+// evaluate live strike counts and quota utilization ratios for downstream handlers.
 func (a *App) RegisterPolicyView(view *quotaPolicyView) {
 	if a == nil || view == nil || view.manager == nil {
 		return

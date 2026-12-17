@@ -104,7 +104,7 @@ https://example.com {
 
 - Rule files accept legacy v1 JSON arrays (`[...]`) or structured v2 JSON objects (`{"version": 2, "defaults": {...}, "rules": [...]}`).
 - V2 rules support compound `all` / `any` / `not` predicates over HTTP fields (`path`, `uri`, `query`, `method`, `host`, `user_agent`, `referer`, `header.<name>`, `headers`, `client_ip`, `var.<name>`), MMDB matches (`mmdb.<name>`, `mmdb.<name>.matched`), and live `bandwidth_quota` policy signals (`quota.strikes.<policy>`, `quota.ratio.<policy>`, `quota.ratio.<policy>.<window>`).
-- Actions include `block`, `allow` (short-circuit), `monitor`, `score`, and `set_var` (`set_vars` plus monotonic `max_vars` for driving stepped downstream challenges such as `cerberus_difficulty`).
+- Actions include `block`, `allow` (short-circuit), `monitor`, `score`, and `set_var` (`set_vars` plus monotonic `max_vars` for driving downstream Caddy matchers or handlers via request variables).
 - `mmdb` blocks accept optional `expiry_field <dot.path>` (Unix seconds or RFC3339; `0` or absent = permanent) so fleet-synced ban MMDBs expire entries on the exact second even between rebuilds.
 - Admin API `POST` / `DELETE /argus/bans` emit structured `ban` / `unban` JSON audit events to the shared decision log sink for fleet ClickHouse reconciliation.
 

@@ -65,11 +65,11 @@ func TestRulesV2PredicatesActionsAndMonotonicMaxVars(t *testing.T) {
       "when": {
         "all": [
           { "field": "mmdb.bandream", "prefix": ["mirrorz.crawler"] },
-          { "not": { "field": "path", "prefix": "/cerberus/" } }
+          { "not": { "field": "path", "prefix": "/challenge/" } }
         ]
       },
       "action": "set_var",
-      "max_vars": { "cerberus_difficulty": 7 },
+      "max_vars": { "challenge_difficulty": 7 },
       "set_vars": { "argus_tag": "bandream_crawler" },
       "log": "monitor"
     },
@@ -78,7 +78,7 @@ func TestRulesV2PredicatesActionsAndMonotonicMaxVars(t *testing.T) {
       "priority": 180,
       "when": { "field": "mmdb.bandream.matched", "exists": true },
       "action": "set_var",
-      "max_vars": { "cerberus_difficulty": 5 }
+      "max_vars": { "challenge_difficulty": 5 }
     },
     {
       "id": "score-hdr-a",
@@ -159,21 +159,21 @@ func TestRulesV2PredicatesActionsAndMonotonicMaxVars(t *testing.T) {
 	if err := m.ServeHTTP(rec, req, nextOK); err != nil || rec.Code != http.StatusOK {
 		t.Fatalf("bandream pow rule: status=%d err=%v want 200", rec.Code, err)
 	}
-	if got := caddyhttp.GetVar(req.Context(), "cerberus_difficulty"); got != "7" {
-		t.Fatalf("cerberus_difficulty=%v want \"7\" (monotonic max_vars)", got)
+	if got := caddyhttp.GetVar(req.Context(), "challenge_difficulty"); got != "7" {
+		t.Fatalf("challenge_difficulty=%v want \"7\" (monotonic max_vars)", got)
 	}
 	if got := caddyhttp.GetVar(req.Context(), "argus_tag"); got != "bandream_crawler" {
 		t.Fatalf("argus_tag=%v want \"bandream_crawler\"", got)
 	}
 
-	// Same IP on /cerberus/ path is excluded by `not` condition -> only the lower rule sets 5.
+	// Same IP on /challenge/ path is excluded by `not` condition -> only the lower rule sets 5.
 	rec = httptest.NewRecorder()
-	req = reqWithCaddyVars(http.MethodGet, "https://mirror.test/cerberus/answer", "198.51.100.77:1234")
+	req = reqWithCaddyVars(http.MethodGet, "https://mirror.test/challenge/answer", "198.51.100.77:1234")
 	if err := m.ServeHTTP(rec, req, nextOK); err != nil || rec.Code != http.StatusOK {
-		t.Fatalf("cerberus path: status=%d err=%v want 200", rec.Code, err)
+		t.Fatalf("challenge path: status=%d err=%v want 200", rec.Code, err)
 	}
-	if got := caddyhttp.GetVar(req.Context(), "cerberus_difficulty"); got != "5" {
-		t.Fatalf("cerberus_difficulty on /cerberus/ = %v want \"5\"", got)
+	if got := caddyhttp.GetVar(req.Context(), "challenge_difficulty"); got != "5" {
+		t.Fatalf("challenge_difficulty on /challenge/ = %v want \"5\"", got)
 	}
 
 	// 4. Anomaly score rules use file defaults.anomaly_threshold (10).
@@ -233,21 +233,21 @@ func TestRulesV2QuotaSignalsStrikesAndRatios(t *testing.T) {
       "priority": 200,
       "when": { "field": "quota.ratio.iso.1h", "gte": 0.75 },
       "action": "set_var",
-      "max_vars": { "cerberus_difficulty": 6 }
+      "max_vars": { "challenge_difficulty": 6 }
     },
     {
       "id": "iso-ratio-any-pow",
       "priority": 180,
       "when": { "field": "quota.ratio.iso", "gte": 0.50 },
       "action": "set_var",
-      "max_vars": { "cerberus_difficulty": 5 }
+      "max_vars": { "challenge_difficulty": 5 }
     },
     {
       "id": "iso-strike-pow",
       "priority": 150,
       "when": { "field": "quota.strikes.iso", "gte": 1 },
       "action": "set_var",
-      "max_vars": { "cerberus_difficulty": 8 }
+      "max_vars": { "challenge_difficulty": 8 }
     }
   ]
 }`), 0o644); err != nil {
@@ -270,8 +270,8 @@ func TestRulesV2QuotaSignalsStrikesAndRatios(t *testing.T) {
 	if err := m.ServeHTTP(httptest.NewRecorder(), req, nextOK); err != nil {
 		t.Fatal(err)
 	}
-	if got := caddyhttp.GetVar(req.Context(), "cerberus_difficulty"); got != nil {
-		t.Fatalf("fresh IP got cerberus_difficulty=%v want nil", got)
+	if got := caddyhttp.GetVar(req.Context(), "challenge_difficulty"); got != nil {
+		t.Fatalf("fresh IP got challenge_difficulty=%v want nil", got)
 	}
 
 	// Record 800 bytes on iso policy (80% of 1h 1000B limit, 40% of 24h 2000B limit).
@@ -282,8 +282,8 @@ func TestRulesV2QuotaSignalsStrikesAndRatios(t *testing.T) {
 	if err := m.ServeHTTP(httptest.NewRecorder(), req, nextOK); err != nil {
 		t.Fatal(err)
 	}
-	if got := caddyhttp.GetVar(req.Context(), "cerberus_difficulty"); got != "6" {
-		t.Fatalf("80%% 1h ratio got cerberus_difficulty=%v want \"6\"", got)
+	if got := caddyhttp.GetVar(req.Context(), "challenge_difficulty"); got != "6" {
+		t.Fatalf("80%% 1h ratio got challenge_difficulty=%v want \"6\"", got)
 	}
 
 	// Whitelisted IP on policy stays at 0 ratio even if usage exists.
@@ -292,11 +292,11 @@ func TestRulesV2QuotaSignalsStrikesAndRatios(t *testing.T) {
 	if err := m.ServeHTTP(httptest.NewRecorder(), req, nextOK); err != nil {
 		t.Fatal(err)
 	}
-	if got := caddyhttp.GetVar(req.Context(), "cerberus_difficulty"); got != nil {
-		t.Fatalf("whitelisted IP got cerberus_difficulty=%v want nil", got)
+	if got := caddyhttp.GetVar(req.Context(), "challenge_difficulty"); got != nil {
+		t.Fatalf("whitelisted IP got challenge_difficulty=%v want nil", got)
 	}
 
-	// Record 1 strike on iso policy -> escalates cerberus_difficulty to 8.
+	// Record 1 strike on iso policy -> escalates challenge_difficulty to 8.
 	out := bw.manager.recordStrike("iso", "198.51.100.40/32", bw.strikePolicy, "curl/8.0")
 	if !out.StrikeRecorded || out.StrikeCount != 1 {
 		t.Fatalf("expected 1st strike, got %+v", out)
@@ -305,8 +305,8 @@ func TestRulesV2QuotaSignalsStrikesAndRatios(t *testing.T) {
 	if err := m.ServeHTTP(httptest.NewRecorder(), req, nextOK); err != nil {
 		t.Fatal(err)
 	}
-	if got := caddyhttp.GetVar(req.Context(), "cerberus_difficulty"); got != "8" {
-		t.Fatalf("after 1 strike got cerberus_difficulty=%v want \"8\"", got)
+	if got := caddyhttp.GetVar(req.Context(), "challenge_difficulty"); got != "8" {
+		t.Fatalf("after 1 strike got challenge_difficulty=%v want \"8\"", got)
 	}
 }
 
