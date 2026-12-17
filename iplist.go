@@ -86,7 +86,7 @@ func readIPFile(path string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open IP list %q: %w", path, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var entries []string
 	scanner := bufio.NewScanner(f)
@@ -364,7 +364,7 @@ func (d *dnsSet) reload() error {
 		if err != nil {
 			return fmt.Errorf("open DNS blacklist %q: %w", d.path, err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 
 		scanner := bufio.NewScanner(f)
 		for scanner.Scan() {

@@ -109,12 +109,6 @@ type mmdbMatch struct {
 	MalformedExpiry bool
 }
 
-// evaluate applies expiry check, field extraction, ignore/match filters,
-// inversion, and mode policy to a decoded MMDB record using time.Now().
-func (c *MMDBConfig) evaluate(record any) mmdbMatch {
-	return c.evaluateAt(record, time.Now())
-}
-
 // evaluateAt evaluates record at the supplied timestamp, ignoring expired entries
 // when ExpiryField is configured.
 func (c *MMDBConfig) evaluateAt(record any, now time.Time) mmdbMatch {
@@ -356,6 +350,9 @@ func parseExpiryTimestamp(raw any) (int64, bool) {
 	case int64:
 		return v, true
 	case uint:
+		if uint64(v) > uint64(1<<63-1) {
+			return 1<<63 - 1, true
+		}
 		return int64(v), true
 	case uint16:
 		return int64(v), true

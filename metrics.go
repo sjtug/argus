@@ -89,17 +89,17 @@ func (m *appMetrics) Collect(ch chan<- prometheus.Metric) {
 		if s.strict {
 			kind = "ip_whitelist"
 		}
-		samples[label{kind, s.metricName}] = sample{entries: uint64(s.Count()), failures: s.reloadErrors.Load()}
+		samples[label{kind, s.metricName}] = sample{entries: uint64(max(0, s.Count())), failures: s.reloadErrors.Load()}
 	}
 	for name, e := range a.dnsSets {
-		samples[label{"dns_blacklist", name}] = sample{entries: uint64(e.val.Count()), failures: e.val.reloadErrors.Load()}
+		samples[label{"dns_blacklist", name}] = sample{entries: uint64(max(0, e.val.Count())), failures: e.val.reloadErrors.Load()}
 	}
 	for _, e := range a.ruleSets {
 		name := e.val.paths[0]
 		if len(e.val.paths) > 1 {
 			name = fmt.Sprintf("%q", e.val.paths)
 		}
-		samples[label{"rules", name}] = sample{entries: uint64(e.val.Count()), failures: e.val.reloadErrors.Load()}
+		samples[label{"rules", name}] = sample{entries: uint64(max(0, e.val.Count())), failures: e.val.reloadErrors.Load()}
 	}
 	for _, e := range a.mmdbs {
 		db := e.val

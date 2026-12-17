@@ -365,7 +365,7 @@ func (m *usageManager) archiveSnapshot(source string, rotatedAt time.Time, polic
 	if err != nil {
 		return "", fmt.Errorf("open snapshot: %w", err)
 	}
-	defer input.Close()
+	defer func() { _ = input.Close() }()
 
 	output, err := os.OpenFile(partial, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {

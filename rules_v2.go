@@ -822,21 +822,15 @@ func (cc *compiledCondition) extractStrings(ctx *ruleEvalContext) ([]string, boo
 
 // applyMaxVar sets key to max(existing, val) as a decimal string in Caddy vars,
 // so multiple escalating rules compose monotonically (e.g. challenge difficulty or risk tier).
-func applyMaxVar(r *http.Request, key string, val int) int {
+func applyMaxVar(r *http.Request, key string, val int) int64 {
 	best := int64(val)
 	if existing := caddyhttp.GetVar(r.Context(), key); existing != nil {
 		if prev, ok := parseVarInt(existing); ok && prev > best {
 			best = prev
 		}
 	}
-	if best > math.MaxInt {
-		best = math.MaxInt
-	}
-	if best < math.MinInt {
-		best = math.MinInt
-	}
 	caddyhttp.SetVar(r.Context(), key, strconv.FormatInt(best, 10))
-	return int(best)
+	return best
 }
 
 // parseVarInt parses an exact int64 value across supported Go/JSON types,

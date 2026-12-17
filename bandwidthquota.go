@@ -879,7 +879,7 @@ func (writer *accountingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, e
 }
 
 func (writer *accountingResponseWriter) Unwrap() http.ResponseWriter {
-	return writer.ResponseWriterWrapper.ResponseWriter
+	return writer.ResponseWriter
 }
 
 func (writer *accountingResponseWriter) account(written int) {
