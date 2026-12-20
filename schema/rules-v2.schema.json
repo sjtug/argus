@@ -135,6 +135,12 @@
           "type": "integer",
           "minimum": 0
         },
+        "extra": {
+          "description": "Literal metadata for this rule's decision log and argus_extra.<key> request variables.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$" },
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
         "set_vars": {
           "type": "object",
           "additionalProperties": { "type": "string" }

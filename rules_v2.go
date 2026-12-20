@@ -51,6 +51,34 @@ type RuleV2 struct {
 	SetVars     map[string]string `json:"set_vars,omitempty"`
 	MaxVars     map[string]int    `json:"max_vars,omitempty"`
 	Log         string            `json:"log,omitempty"`
+	Extra       RuleExtra         `json:"extra,omitempty"`
+}
+
+// RuleExtra is literal metadata attached to a matching v2 rule, not an action.
+type RuleExtra map[string]string
+
+var extraKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
+
+// UnmarshalJSON rejects explicit nulls rather than letting encoding/json
+// silently turn them into a nil map or empty strings.
+func (e *RuleExtra) UnmarshalJSON(data []byte) error {
+	var fields map[string]string
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return fmt.Errorf("rule extra: %w", err)
+	}
+	if fields == nil {
+		return fmt.Errorf("rule extra must be an object")
+	}
+	for key, value := range fields {
+		if !extraKey.MatchString(key) {
+			return fmt.Errorf("invalid rule extra key %q", key)
+		}
+		if value == "" {
+			return fmt.Errorf("rule extra %q must be a non-empty string", key)
+		}
+	}
+	*e = fields
+	return nil
 }
 
 // StringList unmarshals either a single JSON string or a non-empty array of JSON
@@ -415,6 +443,7 @@ func compileRuleV2(r RuleV2) (*compiledRule, error) {
 		setVars:    setVars,
 		maxVars:    maxVars,
 		logMonitor: logMode == "monitor",
+		extra:      r.Extra,
 	}, nil
 }
 

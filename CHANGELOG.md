@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.0-rc2
+
+- Add optional `extra` string metadata to JSON v2 rules. Rule decision logs include the matching rule's own metadata, and Caddy can log selected keys via `{http.vars.argus_extra.<key>}` as distinct values in match order. Existing rules require no changes.
+
 ## v1.0.0-rc1
 
 Initial standalone release of **Argus** (`github.com/sjtug/argus`), replacing SJTUG's legacy `caddy-waf` fork with a lean, clean-slate Caddy v2 plugin suite:

@@ -769,6 +769,10 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 			app:         rt.app,
 		}
 		eval := rt.rules.EvaluateContext(evalCtx, rt.anomalyThreshold)
+		// Publish after evaluation so metadata cannot change later predicates.
+		for key, values := range eval.Extra {
+			caddyhttp.SetVar(r.Context(), "argus_extra."+key, values)
+		}
 		for _, mon := range eval.Monitored {
 			reason := "rule_monitor"
 			switch mon.mode {
@@ -786,6 +790,7 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 				Component: "argus",
 				Action:    "monitor",
 				RuleID:    mon.raw.ID,
+				RuleExtra: mon.extra,
 				Reason:    reason,
 				ClientIP:  clientIP,
 				Score:     mon.raw.Score,
@@ -798,6 +803,7 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 				Component:    "argus",
 				Action:       "block",
 				RuleID:       eval.MatchedRule.raw.ID,
+				RuleExtra:    eval.MatchedRule.extra,
 				Reason:       "rule_match",
 				MetricReason: "rule_match",
 				ClientIP:     clientIP,
