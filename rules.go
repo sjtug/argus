@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -68,6 +69,7 @@ type compiledRule struct {
 	setVars    map[string]string
 	maxVars    map[string]int
 	logMonitor bool
+	extra      RuleExtra
 }
 
 type targetKind int
@@ -495,6 +497,7 @@ type ruleEvalResult struct {
 	Blocked     bool
 	Allowed     bool
 	Monitored   []*compiledRule
+	Extra       map[string][]string
 	MatchedRule *compiledRule
 	TotalScore  int
 	StatusCode  int
@@ -523,6 +526,16 @@ func (rs *ruleSet) EvaluateContext(ctx *ruleEvalContext, anomalyThreshold int) r
 	for _, cr := range snap.rules {
 		if !cr.matches(ctx) {
 			continue
+		}
+		// Record matches before any action can short-circuit. Only allocate
+		// for rules with metadata; never share mutable values across requests.
+		for key, value := range cr.extra {
+			if res.Extra == nil {
+				res.Extra = make(map[string][]string, len(cr.extra))
+			}
+			if !slices.Contains(res.Extra[key], value) {
+				res.Extra[key] = append(res.Extra[key], value)
+			}
 		}
 		switch cr.mode {
 		case ruleModeBlock:

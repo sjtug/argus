@@ -108,6 +108,39 @@ https://example.com {
 - `mmdb` blocks load files up to 64 MiB as immutable copies (immune to external in-place overwrites; larger mmap'd DBs require atomic `rename(2)` publication) and accept optional `expiry_field <dot.path>` (Unix seconds or RFC3339; `0` or absent = permanent) so fleet-synced ban MMDBs expire entries on the exact second even between rebuilds.
 - Admin API `POST` / `DELETE /argus/bans` emit structured `ban` / `unban` JSON audit events to the shared decision log sink for fleet ClickHouse reconciliation.
 
+### Optional rule metadata
+
+A v2 rule can attach literal string pairs in `extra`, independently of its action:
+
+```json
+{
+  "version": 2,
+  "rules": [{
+    "id": "local-policy",
+    "when": { "field": "path", "equals": "/restricted" },
+    "action": "block",
+    "extra": { "ban_reason": "site.example", "category": "downloads" }
+  }]
+}
+```
+
+Keys must match `^[A-Za-z_][A-Za-z0-9_.-]*$` and values must be non-empty strings.
+Unknown fields outside `extra` remain invalid. Use public labels, not secrets: when
+Argus logs a rule decision, the rule's own metadata appears under `extra`. It never
+replaces built-in fields, changes which decisions are logged, or adds metric labels.
+
+For access logs, choose which keys to publish in the Caddyfile:
+
+```caddyfile
+log_append local_reasons {http.vars.argus_extra.ban_reason}
+```
+
+Each `argus_extra.<key>` request variable is a string array, even for a single
+match. Values are distinct and follow evaluation order, including the rule that
+stops evaluation. Unmatched keys are unset. Variables are published after rule
+evaluation, before returning a denial or calling the next handler. To influence
+other rules in the same evaluation, use the `set_var` action instead.
+
 ## Prometheus Metrics
 
 - `caddy_argus_decisions_total{component,action,reason}` — MMDB reasons are configured matching prefixes/values, `mmdb_inverted`, or `mmdb_match`. Full matched values remain in the JSON log and `<var_prefix>_values`.

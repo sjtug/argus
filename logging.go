@@ -212,6 +212,7 @@ type securityEvent struct {
 	Component    string // "argus", "mmdb:<name>", "bandwidth_quota"
 	Action       string // "block", "monitor", "throttle", "strike", "ban"
 	RuleID       string
+	RuleExtra    RuleExtra
 	Reason       string
 	MetricReason string // optional bounded label; never emitted to the decision log
 	ClientIP     string
@@ -233,6 +234,9 @@ func (dl *decisionLogger) Log(r *http.Request, ev securityEvent) {
 		zap.String("client_ip", ev.ClientIP),
 		zap.Int("status", ev.Status),
 	)
+	if len(ev.RuleExtra) != 0 {
+		fields = append(fields, zap.Reflect("extra", ev.RuleExtra))
+	}
 	if ev.Score != 0 {
 		fields = append(fields, zap.Int("score", ev.Score))
 	}
