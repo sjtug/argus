@@ -86,7 +86,12 @@ type activeMMDB struct {
 	key    string
 }
 
+type accessLogFieldSetter interface {
+	Set(zap.Field)
+}
+
 var (
+	_ accessLogFieldSetter        = (*caddyhttp.ExtraLogFields)(nil)
 	_ caddy.Module                = (*Argus)(nil)
 	_ caddy.Provisioner           = (*Argus)(nil)
 	_ caddy.Validator             = (*Argus)(nil)
@@ -631,8 +636,14 @@ func (m *Argus) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	}
 
 	whitelisted := addrErr == nil && rt.ipWhitelist.Contains(addr)
-	if whitelisted && !m.EnforceRulesForWhitelist {
-		return next.ServeHTTP(w, r)
+	if whitelisted {
+		// Record membership even when a subsequent rule denies the request.
+		if fields, ok := r.Context().Value(caddyhttp.ExtraLogFieldsCtxKey).(accessLogFieldSetter); ok {
+			fields.Set(zap.Bool("whitelisted", true))
+		}
+		if !m.EnforceRulesForWhitelist {
+			return next.ServeHTTP(w, r)
+		}
 	}
 
 	now := rt.now()
