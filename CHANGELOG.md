@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add the boolean `whitelisted` field to Caddy access logs for Argus IP whitelist matches, including when `enforce_rules_for_whitelist` is enabled.
+
 ## v1.0.0-rc2
 
 - Add optional `extra` string metadata to JSON v2 rules. Rule decision logs include the matching rule's own metadata, and Caddy can log selected keys via `{http.vars.argus_extra.<key>}` as distinct values in match order. Existing rules require no changes.

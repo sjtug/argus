@@ -179,6 +179,54 @@ func TestArgusZeroResponseWriterWrappingAndDecisionOnlyLogging(t *testing.T) {
 	}
 }
 
+type recordedLogFields map[string]zap.Field
+
+func (fields recordedLogFields) Set(field zap.Field) { fields[field.Key] = field }
+
+func TestArgusWhitelistAccessLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.json")
+	writeConfig(t, path, `[{"id":"blocked","path_prefix":"/blocked"}]`)
+	m := &Argus{IPWhitelist: []string{"192.0.2.0/24", "2001:db8::/48"}, RuleFiles: []string{path}}
+	if err := m.Provision(caddy.Context{}); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Cleanup()
+
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	})
+	for _, tc := range []struct {
+		name, peer     string
+		enforce, match bool
+		status         int
+	}{
+		{"bypass", "192.0.2.10:1234", false, true, http.StatusNoContent},
+		{"enforce", "[2001:db8::1]:1234", true, true, http.StatusForbidden},
+		{"unlisted", "198.51.100.10:1234", false, false, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.EnforceRulesForWhitelist = tc.enforce
+			r := reqWithCaddyVars(http.MethodGet, "https://mirror.test/blocked", tc.peer)
+			r.Header.Set("X-Forwarded-For", "192.0.2.10")
+			r.Header.Set("Whitelisted", "true")
+			fields := recordedLogFields{}
+			r = r.WithContext(context.WithValue(r.Context(), caddyhttp.ExtraLogFieldsCtxKey, fields))
+			w := httptest.NewRecorder()
+			if err := m.ServeHTTP(w, r, next); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != tc.status {
+				t.Fatalf("status = %d, want %d", w.Code, tc.status)
+			}
+			field, ok := fields["whitelisted"]
+			if ok != tc.match || (ok && !field.Equals(zap.Bool("whitelisted", true))) {
+				t.Fatalf("access log fields = %v, want whitelisted present and true: %t", fields, tc.match)
+			}
+		})
+	}
+}
+
 func TestArgusIPListsPrecedenceXFFNonBypassAndJSONHotReload(t *testing.T) {
 	dir := t.TempDir()
 	blPath := filepath.Join(dir, "ip-bl.txt")

@@ -96,6 +96,7 @@ https://example.com {
 ## Request identity and shared resources
 
 - Whitelisted IPs skip **all** `argus` checks, including request rules. Set `enforce_rules_for_whitelist` in `argus` to keep evaluating request rules for those IPs. `bandwidth_quota` has its own `whitelist_file`.
+- When the client IP matches `ip_whitelist_file` or `whitelist_ip`, `argus` adds `"whitelisted": true` to the Caddy access log. The field is absent for non-matches. It records membership, not the outcome: a rule can still block the request with `enforce_rules_for_whitelist` enabled. A match alone does not produce an Argus decision log entry.
 - Both handlers use the direct TCP peer by default. Behind a proxy, configure Caddy's `trusted_proxies` first, then enable `trust_caddy_client_ip` in **each** handler that should use Caddy's verified `client_ip`. Missing or invalid values fall back to the peer. Neither handler reads `X-Forwarded-For` directly.
 - Both switches default to `false`. Use a bare directive or an explicit `true`/`false` in the Caddyfile, or a boolean with the same name in JSON.
 - Routes sharing a `state_path` use one quota database. Identical ordered `rule_file` lists share compiled rules and watchers. Routes sharing a `log_path` use one writer and roller; the first opener sets rotation until the file is released. Keep rotation settings consistent. Severity and query redaction remain per route.
