@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.0.0
 
 - Add the boolean `whitelisted` field to Caddy access logs for Argus IP whitelist matches, including when `enforce_rules_for_whitelist` is enabled.
 
